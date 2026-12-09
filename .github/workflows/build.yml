@@ -84,11 +84,15 @@ jobs:
           - { platform: linux-arm64,   runner: ubuntu-22.04-arm }
           - { platform: macos-arm64,   runner: macos-15 }
           - { platform: macos-x64,     runner: macos-15-intel }
-          - { platform: windows-x64,   runner: windows-2022,   msvc_arch: x64 }
-          - { platform: windows-arm64, runner: windows-11-arm, msvc_arch: arm64 }
+          - { platform: windows-x64,   runner: windows-2022,   msvc_arch: x64,   windows_compiler: cl }
+          # MSVC-built LLVM tools (tblgen) crash on ARM64 hosts, so build with
+          # clang-cl there. Output is MSVC-ABI: users still link with MSVC.
+          - { platform: windows-arm64, runner: windows-11-arm, msvc_arch: arm64, windows_compiler: clang-cl }
     defaults:
       run:
         shell: bash
+    env:
+      WINCC: ${{ matrix.windows_compiler || 'cl' }}
     steps:
       - name: Free disk space (Linux)
         if: runner.os == 'Linux'
@@ -131,6 +135,31 @@ jobs:
         with:
           arch: ${{ matrix.msvc_arch }}
 
+      - name: Native clang-cl (Windows ARM64)
+        if: matrix.windows_compiler == 'clang-cl'
+        shell: pwsh
+        run: |
+          $dir = $null
+          $cmd = Get-Command clang-cl -ErrorAction SilentlyContinue
+          if ($cmd) { $dir = Split-Path $cmd.Source }
+          if (-not $dir) {
+            # Visual Studio's bundled LLVM ("C++ Clang tools for Windows")
+            $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+            $vs = & $vswhere -latest -products * -property installationPath
+            $cand = Join-Path $vs 'VC\Tools\Llvm\ARM64\bin'
+            if (Test-Path (Join-Path $cand 'clang-cl.exe')) { $dir = $cand }
+          }
+          if (-not $dir) {
+            # Fall back to the official Windows-on-Arm LLVM installer.
+            $ver = '22.1.4'
+            $url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-$ver/LLVM-$ver-woa64.exe"
+            Invoke-WebRequest $url -OutFile "$env:RUNNER_TEMP\llvm-woa64.exe"
+            Start-Process "$env:RUNNER_TEMP\llvm-woa64.exe" -ArgumentList '/S','/D=C:\LLVM' -Wait
+            $dir = 'C:\LLVM\bin'
+          }
+          Add-Content $env:GITHUB_PATH $dir
+          & (Join-Path $dir 'clang-cl.exe') --version
+
       - name: Fetch llvm-project ${{ needs.resolve.outputs.ref }}
         env:
           LLVM_REF: ${{ needs.resolve.outputs.ref }}
@@ -143,22 +172,27 @@ jobs:
       - name: Toolchain info
         run: |
           cmake --version | head -1; ninja --version; python --version
-          if [ "$RUNNER_OS" = "Windows" ]; then cl 2>&1 | head -1; else c++ --version | head -1; fi
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            cl 2>&1 | head -1
+            if [ "$WINCC" = "clang-cl" ]; then clang-cl --version | head -1; fi
+          else
+            c++ --version | head -1
+          fi
 
       - name: Build zlib, zstd, libxml2
-        run: python ci/build_llvm_static.py deps --work "$WORK" --launcher ccache
+        run: python ci/build_llvm_static.py deps --work "$WORK" --launcher ccache --windows-compiler "$WINCC"
 
       - name: Build LLVM + Clang
         run: |
           python ci/build_llvm_static.py llvm --work "$WORK" --llvm-src "$LLVM_SRC" \
-            --targets "$TARGETS" --launcher ccache --parallel-link-jobs 2
+            --targets "$TARGETS" --launcher ccache --parallel-link-jobs 2 --windows-compiler "$WINCC"
 
       - name: Merge into one static library and package
         id: pkg
         run: |
           python ci/build_llvm_static.py package --work "$WORK" --llvm-src "$LLVM_SRC" \
             --llvm-ref "${{ needs.resolve.outputs.ref }}" --targets "$TARGETS" \
-            --platform "${{ matrix.platform }}" --out dist
+            --platform "${{ matrix.platform }}" --out dist --windows-compiler "$WINCC"
           ls -la dist
 
       - name: Smoke test (build runner)
@@ -182,6 +216,7 @@ jobs:
             ${{ env.WORK }}/llvm-build/CMakeFiles/CMakeConfigureLog.yaml
             ${{ env.WORK }}/deps-build/*/CMakeFiles/CMakeConfigureLog.yaml
             ${{ env.WORK }}/test/build/CMakeFiles/CMakeConfigureLog.yaml
+            ${{ env.WORK }}/test/smoke_test.log
           if-no-files-found: ignore
 
   # --------------------------------------------------------------------------
@@ -237,6 +272,14 @@ jobs:
           archives=(dist/llvm-clang-static-*-${{ matrix.platform }}.*)
           [ ${#archives[@]} -eq 1 ] || { echo "::error::expected 1 archive, got ${#archives[@]}"; exit 1; }
           python ci/build_llvm_static.py test --work "$RUNNER_TEMP/t" --archive "${archives[0]}"
+
+      - name: Upload smoke test log on failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: smoke-test-log-${{ matrix.platform }}-${{ matrix.runner }}
+          path: ${{ runner.temp }}/t/test/smoke_test.log
+          if-no-files-found: ignore
 
   # --------------------------------------------------------------------------
   release:
