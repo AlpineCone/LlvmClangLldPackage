@@ -1,0 +1,266 @@
+# Builds LLVM + Clang + LLD (and vendored zlib, zstd, libxml2) into ONE static library
+# per platform/arch, then tests each package on fresh runners by linking a
+# smoke-test executable against it and running it.
+#
+#   - Run manually:  Actions > "LLVM/Clang static library" > Run workflow
+#   - Publish:       push a tag named llvm-static-<llvm version>, e.g.
+#                    git tag llvm-static-23.1.7 && git push origin llvm-static-23.1.7
+#                    -> builds llvmorg-23.1.7 and attaches the packages to a GitHub release.
+#
+# Each package contains:
+#   lib/libLLVMClangStatic.a   (LLVMClangStatic.lib on Windows)  <- the one library
+#   include/                    LLVM, LLVM-C, Clang, Clang-C, LLD headers
+#   lib/clang/<major>/include   Clang builtin headers (resource dir)
+#   lib/cmake/LLVMClangStatic/  find_package(LLVMClangStatic) config
+#   link-flags.txt, BUILD-INFO.txt, LICENSES/
+
+name: LLVM/Clang static library
+
+on:
+  workflow_dispatch:
+    inputs:
+      llvm_ref:
+        description: "llvm-project tag, e.g. llvmorg-23.1.7 (empty = latest LLVM release)"
+        required: false
+        default: ""
+      targets:
+        description: "LLVM_TARGETS_TO_BUILD ('all' is much bigger and slower)"
+        required: false
+        default: "X86;AArch64"
+  push:
+    tags: ["llvm-static-*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  TARGETS: ${{ inputs.targets || 'X86;AArch64' }}
+  PYTHONUNBUFFERED: "1"
+
+jobs:
+  # --------------------------------------------------------------------------
+  resolve:
+    name: Resolve LLVM version
+    runs-on: ubuntu-latest
+    outputs:
+      ref: ${{ steps.ref.outputs.ref }}
+    steps:
+      - id: ref
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_REF: ${{ inputs.llvm_ref }}
+        run: |
+          ref="$INPUT_REF"
+          if [ -z "$ref" ] && [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            ref="llvmorg-${GITHUB_REF_NAME#llvm-static-}"   # llvm-static-23.1.7 -> llvmorg-23.1.7
+          fi
+          if [ -z "$ref" ]; then
+            ref=$(gh release view --repo llvm/llvm-project --json tagName --jq .tagName)
+          fi
+          if ! [[ "$ref" =~ ^llvmorg-[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$ ]]; then
+            echo "::error::'$ref' is not an llvm-project release tag"; exit 1
+          fi
+          git ls-remote --exit-code --tags https://github.com/llvm/llvm-project.git "refs/tags/$ref" > /dev/null
+          echo "Building $ref with targets: $TARGETS" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+
+  # --------------------------------------------------------------------------
+  build:
+    name: Build ${{ matrix.platform }}
+    needs: resolve
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Linux is built on the oldest available Ubuntu so the package works with
+          # glibc >= 2.35 / libstdc++ from GCC 11 and newer.
+          - { platform: linux-x64,     runner: ubuntu-22.04 }
+          - { platform: linux-arm64,   runner: ubuntu-22.04-arm }
+          - { platform: macos-arm64,   runner: macos-15 }
+          - { platform: macos-x64,     runner: macos-15-intel }
+          - { platform: windows-x64,   runner: windows-2022,   msvc_arch: x64 }
+          - { platform: windows-arm64, runner: windows-11-arm, msvc_arch: arm64 }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Free disk space (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
+          df -h /
+
+      - name: Set paths
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            git config --global core.longpaths true
+            base="C:/b"          # short path (MAX_PATH) on the big C: drive
+          else
+            base="$RUNNER_TEMP"
+          fi
+          echo "BASE=$base" >> "$GITHUB_ENV"
+          echo "WORK=$base/w" >> "$GITHUB_ENV"
+          echo "LLVM_SRC=$base/llvm-project" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install Ninja
+        run: python -m pip install ninja
+
+      - name: ccache
+        uses: hendrikmuhs/ccache-action@v1
+        continue-on-error: true   # purely a speed-up for re-runs
+        with:
+          key: ${{ matrix.platform }}-${{ needs.resolve.outputs.ref }}
+          max-size: 1500M
+
+      - name: MSVC developer environment
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.msvc_arch }}
+
+      - name: Fetch llvm-project ${{ needs.resolve.outputs.ref }}
+        env:
+          LLVM_REF: ${{ needs.resolve.outputs.ref }}
+        run: |
+          git -c advice.detachedHead=false clone --depth 1 --branch "$LLVM_REF" \
+              --filter=blob:none --sparse https://github.com/llvm/llvm-project.git "$LLVM_SRC"
+          # lld/MachO needs headers from libunwind/include
+          git -C "$LLVM_SRC" sparse-checkout set llvm clang lld cmake third-party libc libunwind/include
+
+      - name: Toolchain info
+        run: |
+          cmake --version | head -1; ninja --version; python --version
+          if [ "$RUNNER_OS" = "Windows" ]; then cl 2>&1 | head -1; else c++ --version | head -1; fi
+
+      - name: Build zlib, zstd, libxml2
+        run: python ci/build_llvm_static.py deps --work "$WORK" --launcher ccache
+
+      - name: Build LLVM + Clang
+        run: |
+          python ci/build_llvm_static.py llvm --work "$WORK" --llvm-src "$LLVM_SRC" \
+            --targets "$TARGETS" --launcher ccache --parallel-link-jobs 2
+
+      - name: Merge into one static library and package
+        id: pkg
+        run: |
+          python ci/build_llvm_static.py package --work "$WORK" --llvm-src "$LLVM_SRC" \
+            --llvm-ref "${{ needs.resolve.outputs.ref }}" --targets "$TARGETS" \
+            --platform "${{ matrix.platform }}" --out dist
+          ls -la dist
+
+      - name: Smoke test (build runner)
+        run: python ci/build_llvm_static.py test --work "$WORK" --archive "${{ steps.pkg.outputs.archive }}"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.pkg.outputs.name }}
+          path: ${{ steps.pkg.outputs.archive }}
+          compression-level: 0     # already compressed
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload CMake logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: cmake-logs-${{ matrix.platform }}
+          path: |
+            ${{ env.WORK }}/llvm-build/CMakeCache.txt
+            ${{ env.WORK }}/llvm-build/CMakeFiles/CMakeConfigureLog.yaml
+            ${{ env.WORK }}/deps-build/*/CMakeFiles/CMakeConfigureLog.yaml
+            ${{ env.WORK }}/test/build/CMakeFiles/CMakeConfigureLog.yaml
+          if-no-files-found: ignore
+
+  # --------------------------------------------------------------------------
+  # Re-test every package on clean runners that never saw the build tree or the
+  # vendored libraries -- proves the archive really is self-contained, and that
+  # it works on other OS versions than the one it was built on.
+  test:
+    name: Test ${{ matrix.platform }} on ${{ matrix.runner }}
+    needs: build
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: linux-x64,     runner: ubuntu-22.04 }
+          - { platform: linux-x64,     runner: ubuntu-24.04 }
+          - { platform: linux-arm64,   runner: ubuntu-24.04-arm }
+          - { platform: macos-arm64,   runner: macos-14 }
+          - { platform: macos-arm64,   runner: macos-26 }
+          - { platform: macos-x64,     runner: macos-15-intel }
+          - { platform: windows-x64,   runner: windows-2025,   msvc_arch: x64 }
+          - { platform: windows-arm64, runner: windows-11-arm, msvc_arch: arm64 }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install Ninja
+        run: python -m pip install ninja
+
+      - name: MSVC developer environment
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.msvc_arch }}
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: llvm-clang-static-*-${{ matrix.platform }}
+          path: dist
+          merge-multiple: true
+
+      - name: Link and run smoke test
+        run: |
+          ls -la dist
+          shopt -s nullglob
+          archives=(dist/llvm-clang-static-*-${{ matrix.platform }}.*)
+          [ ${#archives[@]} -eq 1 ] || { echo "::error::expected 1 archive, got ${#archives[@]}"; exit 1; }
+          python ci/build_llvm_static.py test --work "$RUNNER_TEMP/t" --archive "${archives[0]}"
+
+  # --------------------------------------------------------------------------
+  release:
+    name: Publish GitHub release
+    if: github.ref_type == 'tag'
+    needs: [resolve, test]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: llvm-clang-static-*
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        run: cd dist && sha256sum * | tee SHA256SUMS.txt
+
+      - uses: softprops/action-gh-release@v3
+        with:
+          name: LLVM/Clang/LLD ${{ needs.resolve.outputs.ref }} static libraries
+          body: |
+            Single-file static LLVM + Clang + LLD libraries built from `${{ needs.resolve.outputs.ref }}`
+            (zlib, zstd and libxml2 included). See BUILD-INFO.txt inside each archive.
+          files: dist/*
+          fail_on_unmatched_files: true
