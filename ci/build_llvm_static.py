@@ -1,0 +1,608 @@
+#!/usr/bin/env python3
+"""
+Build LLVM + Clang + LLD, plus vendored zlib, zstd and libxml2, and merge everything
+into ONE self-contained static library per platform.
+
+Subcommands (run in order; each one reuses the work directory of the previous):
+
+  deps     clone + build zlib, zstd, libxml2 as static libs
+  llvm     configure + build + install LLVM/Clang static libs against those deps
+  package  merge every archive into one library, write headers, CMake config,
+           link-flags file and licenses, then compress the result
+  test     configure, build and run ci/smoke_test against an extracted package
+           (works on a fresh machine: only needs the package + a C++ compiler)
+
+Works on Linux (GCC), macOS (Apple Clang) and Windows (MSVC, run from a
+Developer Command Prompt / after ilammy/msvc-dev-cmd).
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import textwrap
+import zipfile
+from pathlib import Path
+
+# ----------------------------------------------------------------------------
+# Pinned dependency versions (bump these when you want newer ones)
+# ----------------------------------------------------------------------------
+DEPS = {
+    "zlib": ("https://github.com/madler/zlib.git", "v1.4"),
+    "zstd": ("https://github.com/facebook/zstd.git", "v1.6.0"),
+    "libxml2": ("https://github.com/GNOME/libxml2.git", "v2.15.4"),
+}
+
+LIB_BASENAME = "LLVMClangStatic"  # -> libLLVMClangStatic.a / LLVMClangStatic.lib
+
+IS_WIN = sys.platform == "win32"
+IS_MAC = sys.platform == "darwin"
+IS_LINUX = sys.platform.startswith("linux")
+LIB_EXT = ".lib" if IS_WIN else ".a"
+HERE = Path(__file__).resolve().parent
+
+
+# ----------------------------------------------------------------------------
+# helpers
+# ----------------------------------------------------------------------------
+def log(msg: str) -> None:
+    print(f"\n=== {msg}", flush=True)
+
+
+def run(cmd, cwd=None, env=None, input_text=None) -> None:
+    cmd = [str(c) for c in cmd]
+    print("+ " + " ".join(cmd), flush=True)
+    subprocess.run(cmd, cwd=cwd, env=env, check=True, text=True, input=input_text)
+
+
+def run_logged(cmd, log: Path) -> None:
+    """Like run(), but also appends all output to `log` (kept for CI artifacts)."""
+    cmd = [str(c) for c in cmd]
+    print("+ " + " ".join(cmd), flush=True)
+    with open(log, "a", encoding="utf-8", errors="replace") as fh:
+        fh.write("+ " + " ".join(cmd) + "\n")
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                text=True, errors="replace")
+        for line in proc.stdout:
+            sys.stdout.write(line)
+            fh.write(line)
+        rc = proc.wait()
+        fh.write(f"[exit code {rc}]\n")
+    sys.stdout.flush()
+    if rc != 0:
+        raise subprocess.CalledProcessError(rc, cmd)
+
+
+def capture(cmd) -> str:
+    return subprocess.run([str(c) for c in cmd], check=True, text=True,
+                          capture_output=True).stdout.strip()
+
+
+def host_arch() -> str:
+    m = platform.machine().lower()
+    if m in ("x86_64", "amd64", "x64"):
+        return "x64"
+    if m in ("arm64", "aarch64"):
+        return "arm64"
+    raise SystemExit(f"unsupported architecture: {m}")
+
+
+def platform_name() -> str:
+    osname = "windows" if IS_WIN else "macos" if IS_MAC else "linux"
+    return f"{osname}-{host_arch()}"
+
+
+def msvc_runtime(crt: str) -> str:
+    return {"MD": "MultiThreadedDLL", "MT": "MultiThreaded"}[crt]
+
+
+def find_one(directory: Path, patterns: list[str]) -> Path:
+    for pat in patterns:
+        hits = sorted(directory.glob(pat))
+        if hits:
+            return hits[0]
+    raise SystemExit(f"could not find any of {patterns} in {directory}")
+
+
+def common_cmake_args(a) -> list[str]:
+    args = [
+        "-G", "Ninja",
+        "-DCMAKE_BUILD_TYPE=Release",
+        "-DCMAKE_POSITION_INDEPENDENT_CODE=ON",  # lets users link into .so/.dylib too
+    ]
+    if IS_MAC:
+        mac_arch = "arm64" if host_arch() == "arm64" else "x86_64"
+        args += [f"-DCMAKE_OSX_DEPLOYMENT_TARGET={a.macos_min}",
+                 f"-DCMAKE_OSX_ARCHITECTURES={mac_arch}"]
+    if IS_WIN:
+        cc = a.windows_compiler  # "cl" (MSVC) or "clang-cl" (MSVC-compatible)
+        args += [f"-DCMAKE_C_COMPILER={cc}", f"-DCMAKE_CXX_COMPILER={cc}",
+                 "-DCMAKE_POLICY_DEFAULT_CMP0091=NEW",
+                 f"-DCMAKE_MSVC_RUNTIME_LIBRARY={msvc_runtime(a.msvc_crt)}"]
+    if a.launcher and shutil.which(a.launcher):
+        args += [f"-DCMAKE_C_COMPILER_LAUNCHER={a.launcher}",
+                 f"-DCMAKE_CXX_COMPILER_LAUNCHER={a.launcher}"]
+    return args
+
+
+def paths(a):
+    w = Path(a.work).resolve()
+    return {
+        "src": w / "src",
+        "deps_build": w / "deps-build",
+        "deps": w / "deps",            # install prefix of zlib/zstd/libxml2
+        "llvm_build": w / "llvm-build",
+        "llvm_install": w / "llvm-install",
+        "pkg_root": w / "package",
+    }
+
+
+def dep_libs(deps_prefix: Path) -> dict[str, Path]:
+    lib = deps_prefix / "lib"
+    if IS_WIN:
+        return {
+            "zlib": find_one(lib, ["libz*.lib", "zlibstatic.lib", "zs.lib"]),
+            "zstd": find_one(lib, ["zstd_static.lib"]),
+            "libxml2": find_one(lib, ["libxml2s.lib", "libxml2.lib", "xml2*.lib"]),
+        }
+    return {
+        "zlib": find_one(lib, ["libz.a"]),
+        "zstd": find_one(lib, ["libzstd.a"]),
+        "libxml2": find_one(lib, ["libxml2.a"]),
+    }
+
+
+# ----------------------------------------------------------------------------
+# deps
+# ----------------------------------------------------------------------------
+def cmd_deps(a) -> None:
+    p = paths(a)
+    p["src"].mkdir(parents=True, exist_ok=True)
+    for name, (url, tag) in DEPS.items():
+        dst = p["src"] / name
+        if not dst.exists():
+            log(f"clone {name} {tag}")
+            run(["git", "-c", "advice.detachedHead=false", "clone", "--depth", "1",
+                 "--branch", tag, url, dst])
+
+    base = common_cmake_args(a) + [f"-DCMAKE_INSTALL_PREFIX={p['deps']}",
+                                   "-DBUILD_SHARED_LIBS=OFF"]
+    specs = {
+        "zlib": (p["src"] / "zlib", [
+            "-DZLIB_BUILD_SHARED=OFF", "-DZLIB_BUILD_STATIC=ON",
+            "-DZLIB_BUILD_TESTING=OFF"]),
+        "zstd": (p["src"] / "zstd" / "build" / "cmake", [
+            "-DZSTD_BUILD_SHARED=OFF", "-DZSTD_BUILD_STATIC=ON",
+            "-DZSTD_BUILD_PROGRAMS=OFF", "-DZSTD_BUILD_TESTS=OFF",
+            "-DZSTD_BUILD_CONTRIB=OFF", "-DZSTD_LEGACY_SUPPORT=OFF",
+            "-DZSTD_MULTITHREAD_SUPPORT=OFF"]),
+        "libxml2": (p["src"] / "libxml2", [
+            "-DLIBXML2_WITH_ICONV=OFF", "-DLIBXML2_WITH_ICU=OFF",
+            "-DLIBXML2_WITH_LZMA=OFF", "-DLIBXML2_WITH_ZLIB=OFF",
+            "-DLIBXML2_WITH_PYTHON=OFF", "-DLIBXML2_WITH_PROGRAMS=OFF",
+            "-DLIBXML2_WITH_TESTS=OFF", "-DLIBXML2_WITH_DOCS=OFF",
+            "-DLIBXML2_WITH_HTTP=OFF", "-DLIBXML2_WITH_MODULES=OFF",
+            "-DLIBXML2_WITH_READLINE=OFF"]),
+    }
+    for name, (src, extra) in specs.items():
+        log(f"build {name}")
+        bdir = p["deps_build"] / name
+        run(["cmake", "-S", src, "-B", bdir] + base + extra)
+        run(["cmake", "--build", bdir])
+        run(["cmake", "--install", bdir])
+
+    for name, lib in dep_libs(p["deps"]).items():
+        print(f"{name}: {lib}")
+
+
+# ----------------------------------------------------------------------------
+# llvm
+# ----------------------------------------------------------------------------
+def cmd_llvm(a) -> None:
+    p = paths(a)
+    src = Path(a.llvm_src).resolve() / "llvm"
+    libs = dep_libs(p["deps"])
+    inc = p["deps"] / "include"
+
+    env = os.environ.copy()
+    pc_dir = p["deps"] / "lib" / "pkgconfig"
+    env["PKG_CONFIG_PATH"] = str(pc_dir) + os.pathsep + env.get("PKG_CONFIG_PATH", "")
+
+    args = common_cmake_args(a) + [
+        f"-DCMAKE_INSTALL_PREFIX={p['llvm_install']}",
+        f"-DCMAKE_PREFIX_PATH={p['deps']}",
+        "-DLLVM_ENABLE_PROJECTS=clang;lld",
+        f"-DLLVM_TARGETS_TO_BUILD={a.targets}",
+        "-DLLVM_ENABLE_ASSERTIONS=OFF",
+        "-DBUILD_SHARED_LIBS=OFF",
+        "-DLLVM_BUILD_LLVM_DYLIB=OFF",
+        "-DLLVM_LINK_LLVM_DYLIB=OFF",
+        "-DLLVM_BUILD_TOOLS=OFF",       # libraries only (tools still get build targets)
+        "-DLLVM_BUILD_UTILS=OFF",
+        "-DCLANG_BUILD_TOOLS=OFF",
+        "-DLLD_BUILD_TOOLS=OFF",        # lld as libraries only (no ld.lld binary)
+        "-DLLVM_INCLUDE_TESTS=OFF", "-DCLANG_INCLUDE_TESTS=OFF",
+        "-DLLVM_INCLUDE_EXAMPLES=OFF", "-DLLVM_INCLUDE_BENCHMARKS=OFF",
+        "-DLLVM_INCLUDE_DOCS=OFF", "-DCLANG_INCLUDE_DOCS=OFF",
+        "-DLLVM_ENABLE_BINDINGS=OFF",
+        "-DLLVM_ENABLE_LIBEDIT=OFF", "-DLLVM_ENABLE_LIBPFM=OFF",
+        "-DLLVM_ENABLE_CURL=OFF", "-DLLVM_ENABLE_HTTPLIB=OFF",
+        "-DLLVM_ENABLE_FFI=OFF",
+        "-DLLVM_ENABLE_Z3_SOLVER=OFF",
+        "-DCLANG_PLUGIN_SUPPORT=OFF",
+        "-DLIBCLANG_BUILD_STATIC=ON",   # static C API (libclang) too
+        # --- vendored compression / xml libraries -----------------------------
+        "-DLLVM_ENABLE_ZLIB=FORCE_ON",
+        f"-DZLIB_LIBRARY={libs['zlib']}",
+        f"-DZLIB_LIBRARY_RELEASE={libs['zlib']}",
+        f"-DZLIB_INCLUDE_DIR={inc}",
+        "-DLLVM_ENABLE_ZSTD=FORCE_ON",
+        "-DLLVM_USE_STATIC_ZSTD=ON",
+        f"-Dzstd_LIBRARY={libs['zstd']}",
+        f"-Dzstd_STATIC_LIBRARY={libs['zstd']}",
+        f"-Dzstd_INCLUDE_DIR={inc}",
+        "-DLLVM_ENABLE_LIBXML2=FORCE_ON",
+        f"-DLIBXML2_LIBRARY={libs['libxml2']}",
+        f"-DLIBXML2_STATIC_LIBRARY={libs['libxml2']}",
+        f"-DLIBXML2_INCLUDE_DIR={inc / 'libxml2'}",
+    ]
+    if IS_WIN:
+        # LLVM_ENABLE_PIC=OFF is what makes libclang build as a static .lib with
+        # MSVC (PIC is meaningless for COFF anyway). LIBXML_STATIC stops the
+        # libxml2 headers from using dllimport; bcrypt is libxml2's RNG dep.
+        # *_INIT so CMake's own MSVC defaults (/EHsc, /machine:...) are kept.
+        args += ["-DLLVM_ENABLE_PIC=OFF",
+                 "-DCMAKE_C_FLAGS_INIT=/DLIBXML_STATIC",
+                 "-DCMAKE_CXX_FLAGS_INIT=/DLIBXML_STATIC",
+                 "-DCMAKE_EXE_LINKER_FLAGS_INIT=bcrypt.lib",
+                 "-DCMAKE_SHARED_LINKER_FLAGS_INIT=bcrypt.lib"]
+    if a.parallel_link_jobs:
+        args += [f"-DLLVM_PARALLEL_LINK_JOBS={a.parallel_link_jobs}"]
+
+    log("configure LLVM")
+    run(["cmake", "-S", src, "-B", p["llvm_build"]] + args, env=env)
+    log("build LLVM")
+    run(["cmake", "--build", p["llvm_build"]], env=env)
+    # llvm-ar is only needed to merge archives on Linux.
+    if IS_LINUX:
+        run(["cmake", "--build", p["llvm_build"], "--target", "llvm-ar"], env=env)
+    log("install LLVM")
+    run(["cmake", "--install", p["llvm_build"]], env=env)
+
+
+# ----------------------------------------------------------------------------
+# package
+# ----------------------------------------------------------------------------
+def clang_cl_builtins() -> Path | None:
+    """clang-cl may emit calls to compiler-rt helpers (e.g. 128-bit division)
+    that MSVC's libraries don't provide. Bundle clang's builtins library so
+    MSVC users can still link the package with plain link.exe."""
+    try:
+        res = Path(capture(["clang-cl", "/clang:-print-resource-dir"]))
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    arch = "aarch64" if host_arch() == "arm64" else "x86_64"
+    for pat in [f"lib/windows/clang_rt.builtins-{arch}.lib",
+                f"lib/{arch}-pc-windows-msvc/clang_rt.builtins.lib",
+                "lib/*windows*/clang_rt.builtins*.lib"]:
+        hits = sorted(res.glob(pat))
+        if hits:
+            return hits[0]
+    return None
+
+
+def collect_archives(p, a) -> list[Path]:
+    lib = p["llvm_install"] / "lib"
+    if IS_WIN:
+        pats = ["LLVM*.lib", "clang*.lib", "libclang.lib", "lld*.lib"]
+    else:
+        pats = ["libLLVM*.a", "libclang*.a", "liblld*.a"]
+    found: list[Path] = []
+    for pat in pats:
+        found += sorted(lib.glob(pat))
+    found = sorted(set(found))
+    if len(found) < 50:
+        raise SystemExit(f"only {len(found)} LLVM/Clang archives found in {lib}")
+    lld = [f for f in found if f.name.lower().startswith(("liblld", "lld"))]
+    if len(lld) < 6:  # lldCommon, lldCOFF, lldELF, lldMachO, lldMinGW, lldWasm
+        raise SystemExit(f"expected 6 lld archives, found {[f.name for f in lld]}")
+    found += list(dep_libs(p["deps"]).values())
+    if IS_WIN and a.windows_compiler == "clang-cl":
+        rt = clang_cl_builtins()
+        if rt:
+            print(f"bundling compiler-rt builtins: {rt}")
+            found.append(rt)
+        else:
+            print("WARNING: clang_rt.builtins not found; MSVC users may hit "
+                  "unresolved __udivti3-style symbols", flush=True)
+    return found
+
+
+def merge_archives(p, inputs: list[Path], out: Path) -> None:
+    out.parent.mkdir(parents=True, exist_ok=True)
+    if out.exists():
+        out.unlink()
+    log(f"merge {len(inputs)} archives -> {out.name}")
+    if IS_WIN:
+        rsp = out.with_suffix(".rsp")
+        rsp.write_text("\n".join(f'"{i}"' for i in inputs) + "\n")
+        run(["lib", "/NOLOGO", f"/OUT:{out}", f"@{rsp}"])
+        rsp.unlink()
+    elif IS_MAC:
+        run(["libtool", "-static", "-no_warning_for_no_symbols", "-o", out] + inputs)
+    else:
+        ar = p["llvm_build"] / "bin" / "llvm-ar"
+        ar = ar if ar.exists() else Path(shutil.which("ar"))
+        for i in inputs + [out]:
+            if any(ch in str(i) for ch in " ;*+"):
+                raise SystemExit(f"MRI scripts cannot handle this path: {i}")
+        script = [f"CREATE {out}"] + [f"ADDLIB {i}" for i in inputs] + ["SAVE", "END"]
+        run([ar, "-M"], input_text="\n".join(script) + "\n")
+        ranlib = p["llvm_build"] / "bin" / "llvm-ranlib"
+        run([ranlib if ranlib.exists() else "ranlib", out])
+
+
+def system_libs(p) -> list[str]:
+    """Collect the plain system libraries LLVM's exported targets link to."""
+    texts = []
+    for f in [p["llvm_install"] / "lib/cmake/llvm/LLVMExports.cmake",
+              p["llvm_install"] / "lib/cmake/clang/ClangTargets.cmake",
+              p["llvm_install"] / "lib/cmake/lld/LLDTargets.cmake"]:
+        if f.exists():
+            texts.append(f.read_text(errors="replace"))
+    found: list[str] = []
+    for text in texts:
+        for m in re.finditer(r'INTERFACE_LINK_LIBRARIES "([^"]*)"', text):
+            for tok in m.group(1).split(";"):
+                tok = re.sub(r"^\$<LINK_ONLY:(.*)>$", r"\1", tok.strip())
+                if (not tok or "::" in tok or "$<" in tok or "/" in tok or "\\" in tok
+                        or tok.startswith(("LLVM", "clang", "obj.", "libclang", "lld"))
+                        or tok.endswith((".a", ".lib", ".so", ".dylib"))):
+                    continue
+                if tok not in found:
+                    found.append(tok)
+    # baseline that must always be there
+    if IS_WIN:
+        base = ["psapi", "shell32", "ole32", "uuid", "advapi32", "ws2_32",
+                "ntdll", "version", "bcrypt"]
+    elif IS_MAC:
+        base = ["m"]
+    else:
+        base = ["pthread", "dl", "m", "rt"]
+    out = []
+    for lib in base + found:
+        norm = lib[2:] if lib.startswith("-l") else lib
+        if norm == "-pthread":
+            norm = "pthread"
+        if norm not in out:
+            out.append(norm)
+    return out
+
+
+def write_cmake_config(pkg: Path, version: str, sys_libs: list[str], targets: str,
+                       crt: str) -> None:
+    cfg_dir = pkg / "lib" / "cmake" / LIB_BASENAME
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    lib_file = (LIB_BASENAME + ".lib") if IS_WIN else ("lib" + LIB_BASENAME + ".a")
+    major = version.split(".")[0]
+    n = LIB_BASENAME
+    link = ([] if IS_WIN else ["Threads::Threads"]) + sys_libs
+    lines = [
+        "# Generated by ci/build_llvm_static.py",
+        "# Usage:",
+        f"#   find_package({n} REQUIRED)   # with CMAKE_PREFIX_PATH=<package dir>",
+        f"#   target_link_libraries(app PRIVATE {n}::{n})",
+        "include(CMakeFindDependencyMacro)",
+    ]
+    if not IS_WIN:
+        lines.append("find_dependency(Threads)")
+    lines += [
+        'get_filename_component(_lcs_prefix "${CMAKE_CURRENT_LIST_DIR}/../../.." ABSOLUTE)',
+        "",
+        f'set({n}_LLVM_VERSION "{version}")',
+        f'set({n}_TARGETS "{targets}")',
+        f'set({n}_MSVC_RUNTIME "{msvc_runtime(crt) if IS_WIN else ""}")',
+        "# Clang's builtin headers (stddef.h, stdarg.h, intrinsics...). Use it as the",
+        "# resource dir (-resource-dir / HeaderSearchOptions::ResourceDir) when the",
+        "# code you compile includes system headers.",
+        f'set({n}_RESOURCE_DIR "${{_lcs_prefix}}/lib/clang/{major}")',
+        "",
+        f"if(NOT TARGET {n}::{n})",
+        f"  add_library({n}::{n} STATIC IMPORTED)",
+        f"  set_target_properties({n}::{n} PROPERTIES",
+        f'    IMPORTED_LOCATION "${{_lcs_prefix}}/lib/{lib_file}"',
+        '    IMPORTED_LINK_INTERFACE_LANGUAGES "CXX"',
+        '    INTERFACE_INCLUDE_DIRECTORIES "${_lcs_prefix}/include"',
+        '    INTERFACE_COMPILE_FEATURES "cxx_std_17"',
+        '    INTERFACE_COMPILE_DEFINITIONS "CINDEX_NO_EXPORTS"',
+        f'    INTERFACE_LINK_LIBRARIES "{";".join(link)}"',
+    ]
+    if IS_WIN:
+        lines.append('    INTERFACE_COMPILE_OPTIONS "$<$<COMPILE_LANG_AND_ID:CXX,MSVC>:/Zc:__cplusplus>"')
+    lines += ["  )", "endif()", "unset(_lcs_prefix)", ""]
+    (cfg_dir / f"{n}Config.cmake").write_text("\n".join(lines))
+    (cfg_dir / f"{LIB_BASENAME}ConfigVersion.cmake").write_text(textwrap.dedent(f"""\
+        set(PACKAGE_VERSION "{version}")
+        if(PACKAGE_FIND_VERSION VERSION_GREATER PACKAGE_VERSION)
+          set(PACKAGE_VERSION_COMPATIBLE FALSE)
+        else()
+          set(PACKAGE_VERSION_COMPATIBLE TRUE)
+          if(PACKAGE_FIND_VERSION STREQUAL PACKAGE_VERSION)
+            set(PACKAGE_VERSION_EXACT TRUE)
+          endif()
+        endif()
+        """))
+
+
+def llvm_version(p) -> str:
+    cfg = (p["llvm_install"] / "include/llvm/Config/llvm-config.h").read_text()
+    return re.search(r'#define LLVM_VERSION_STRING "([^"]+)"', cfg).group(1)
+
+
+def cmd_package(a) -> None:
+    p = paths(a)
+    version = llvm_version(p)
+    name = f"llvm-clang-static-{version}-{a.platform or platform_name()}"
+    if IS_WIN and a.msvc_crt != "MD":
+        name += f"-{a.msvc_crt.lower()}"
+    pkg = p["pkg_root"] / name
+    if pkg.exists():
+        shutil.rmtree(pkg)
+    (pkg / "lib").mkdir(parents=True)
+
+    lib_file = (LIB_BASENAME + ".lib") if IS_WIN else ("lib" + LIB_BASENAME + ".a")
+    merge_archives(p, collect_archives(p, a), pkg / "lib" / lib_file)
+
+    log("copy headers")
+    shutil.copytree(p["llvm_install"] / "include", pkg / "include")
+    major = version.split(".")[0]
+    shutil.copytree(p["llvm_install"] / "lib" / "clang" / major,
+                    pkg / "lib" / "clang" / major)
+
+    sys_libs = system_libs(p)
+    write_cmake_config(pkg, version, sys_libs, a.targets, a.msvc_crt)
+
+    if IS_WIN:
+        flags = " ".join([lib_file] + [f"{l}.lib" for l in sys_libs])
+    else:
+        flags = " ".join([f"-l{LIB_BASENAME}"] + [f"-l{l}" for l in sys_libs])
+    info = textwrap.dedent(f"""\
+        LLVM/Clang/LLD {version} as a single static library
+        platform      : {a.platform or platform_name()}
+        llvm ref      : {a.llvm_ref}
+        llvm targets  : {a.targets}
+        zlib/zstd/xml2: {', '.join(f'{k} {v[1]}' for k, v in DEPS.items())} (vendored)
+        """)
+    if IS_WIN:
+        info += f"MSVC runtime  : {msvc_runtime(a.msvc_crt)} (/{a.msvc_crt}); link a Release config\n"
+        info += f"compiled with : {a.windows_compiler} (MSVC ABI; link with MSVC link.exe or lld-link)\n"
+    if IS_MAC:
+        info += f"macOS minimum : {a.macos_min}\n"
+    info += textwrap.dedent(f"""
+        Compile flags : -std=c++17 -I<pkg>/include -DCINDEX_NO_EXPORTS{' /Zc:__cplusplus' if IS_WIN else ''}
+        Link flags    : -L<pkg>/lib {flags}
+        CMake         : find_package({LIB_BASENAME}) with CMAKE_PREFIX_PATH=<pkg>
+        Resource dir  : <pkg>/lib/clang/{major}  (clang builtin headers, needed at runtime
+                        when the code you compile includes system headers)
+        """)
+    (pkg / "BUILD-INFO.txt").write_text(info)
+    (pkg / "link-flags.txt").write_text(flags + "\n")
+    print(info)
+
+    lic = pkg / "LICENSES"
+    lic.mkdir()
+    src = Path(a.llvm_src).resolve()
+    for dst, f in [("LLVM-LICENSE.txt", src / "llvm/LICENSE.TXT"),
+                   ("CLANG-LICENSE.txt", src / "clang/LICENSE.TXT"),
+                   ("LLD-LICENSE.txt", src / "lld/LICENSE.TXT"),
+                   ("ZLIB-LICENSE.txt", p["src"] / "zlib/LICENSE"),
+                   ("ZSTD-LICENSE.txt", p["src"] / "zstd/LICENSE"),
+                   ("LIBXML2-COPYRIGHT.txt", p["src"] / "libxml2/Copyright")]:
+        if f.exists():
+            shutil.copy(f, lic / dst)
+
+    size_mb = (pkg / "lib" / lib_file).stat().st_size / 1e6
+    log(f"{lib_file}: {size_mb:.0f} MB")
+
+    out_dir = Path(a.out).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if IS_WIN:
+        archive = out_dir / f"{name}.zip"
+        log(f"zip -> {archive}")
+        with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
+            for f in sorted(pkg.rglob("*")):
+                z.write(f, f.relative_to(p["pkg_root"]))
+    else:
+        archive = out_dir / f"{name}.tar.xz"
+        log(f"tar -> {archive}")
+        env = dict(os.environ, XZ_OPT="-6 -T0")
+        run(["tar", "-cJf", archive, "-C", p["pkg_root"], name], env=env)
+    gh_out = os.environ.get("GITHUB_OUTPUT")
+    if gh_out:
+        with open(gh_out, "a") as fh:
+            fh.write(f"archive={archive}\nname={name}\n")
+
+
+# ----------------------------------------------------------------------------
+# test
+# ----------------------------------------------------------------------------
+def extract(archive: Path, dest: Path) -> Path:
+    if dest.exists():
+        shutil.rmtree(dest)
+    dest.mkdir(parents=True)
+    if archive.suffix == ".zip":
+        with zipfile.ZipFile(archive) as z:
+            z.extractall(dest)
+    else:
+        with tarfile.open(archive) as t:
+            if hasattr(tarfile, "data_filter"):
+                t.extractall(dest, filter="data")
+            else:
+                t.extractall(dest)
+    (root,) = [d for d in dest.iterdir() if d.is_dir()]
+    return root
+
+
+def cmd_test(a) -> None:
+    archive = Path(a.archive).resolve()
+    work = Path(a.work).resolve() / "test"
+    pkg = extract(archive, work / "pkg")
+    log(f"testing {pkg.name}")
+    bdir = work / "build"
+    if bdir.exists():
+        shutil.rmtree(bdir)
+    args = ["-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release", f"-DCMAKE_PREFIX_PATH={pkg}"]
+    if IS_WIN:
+        args += ["-DCMAKE_C_COMPILER=cl", "-DCMAKE_CXX_COMPILER=cl",
+                 "-DCMAKE_POLICY_DEFAULT_CMP0091=NEW",
+                 f"-DCMAKE_MSVC_RUNTIME_LIBRARY={msvc_runtime(a.msvc_crt)}"]
+    if IS_MAC:
+        args += [f"-DCMAKE_OSX_DEPLOYMENT_TARGET={a.macos_min}"]
+    log_file = work / "smoke_test.log"
+    log_file.unlink(missing_ok=True)
+    print(f"(full output also saved to {log_file})")
+    run_logged(["cmake", "-S", HERE / "smoke_test", "-B", bdir] + args, log_file)
+    run_logged(["cmake", "--build", bdir, "--verbose"], log_file)
+    exe = bdir / ("smoke_test.exe" if IS_WIN else "smoke_test")
+    if not IS_WIN:
+        log("dynamic dependencies of the test executable")
+        if IS_MAC:
+            run_logged(["otool", "-L", exe], log_file)
+        else:
+            run_logged(["ldd", exe], log_file)
+    (resource_dir,) = sorted((pkg / "lib" / "clang").iterdir())
+    run_logged([exe, resource_dir], log_file)
+    log("smoke test passed")
+
+
+# ----------------------------------------------------------------------------
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("command", choices=["deps", "llvm", "package", "test"])
+    ap.add_argument("--work", default="_work", help="scratch directory")
+    ap.add_argument("--llvm-src", default="llvm-project", help="llvm-project checkout")
+    ap.add_argument("--llvm-ref", default="unknown", help="for BUILD-INFO.txt only")
+    ap.add_argument("--targets", default="X86;AArch64",
+                    help="LLVM_TARGETS_TO_BUILD (e.g. 'all', 'X86;AArch64;WebAssembly')")
+    ap.add_argument("--platform", default="", help="package name suffix (default: auto)")
+    ap.add_argument("--out", default="dist", help="where the package archive goes")
+    ap.add_argument("--archive", help="package archive to test (test command)")
+    ap.add_argument("--msvc-crt", default="MD", choices=["MD", "MT"],
+                    help="MSVC runtime: MD = /MD (DLL CRT), MT = /MT (static CRT)")
+    ap.add_argument("--macos-min", default="11.0", help="macOS deployment target")
+    ap.add_argument("--windows-compiler", default="cl", choices=["cl", "clang-cl"],
+                    help="compiler used to BUILD on Windows (the test always uses MSVC cl)")
+    ap.add_argument("--launcher", default="", help="compiler launcher, e.g. ccache")
+    ap.add_argument("--parallel-link-jobs", type=int, default=0)
+    a = ap.parse_args()
+    {"deps": cmd_deps, "llvm": cmd_llvm, "package": cmd_package, "test": cmd_test}[a.command](a)
+
+
+if __name__ == "__main__":
+    main()
