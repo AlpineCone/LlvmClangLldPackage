@@ -128,6 +128,10 @@ jobs:
         with:
           key: ${{ matrix.platform }}-${{ needs.resolve.outputs.ref }}
           max-size: 1500M
+          # Download ccache's own release binary. Never Homebrew: Intel macOS
+          # has no bottles any more, so brew compiled Python, z3 and all of
+          # LLVM from source until the job was cancelled.
+          install: binary
 
       - name: MSVC developer environment
         if: runner.os == 'Windows'
