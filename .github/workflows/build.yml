@@ -24,9 +24,9 @@ on:
         required: false
         default: ""
       targets:
-        description: "LLVM_TARGETS_TO_BUILD ('all' is much bigger and slower)"
+        description: "LLVM_TARGETS_TO_BUILD ('X86;AArch64' is smaller and faster)"
         required: false
-        default: "X86;AArch64"
+        default: "all"
   push:
     tags: ["llvm-static-*"]
 
@@ -38,7 +38,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  TARGETS: ${{ inputs.targets || 'X86;AArch64' }}
+  TARGETS: ${{ inputs.targets || 'all' }}
   PYTHONUNBUFFERED: "1"
 
 jobs:

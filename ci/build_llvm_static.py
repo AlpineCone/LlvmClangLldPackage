@@ -734,7 +734,7 @@ def main() -> None:
     ap.add_argument("--work", default="_work", help="scratch directory")
     ap.add_argument("--llvm-src", default="llvm-project", help="llvm-project checkout")
     ap.add_argument("--llvm-ref", default="unknown", help="for BUILD-INFO.txt only")
-    ap.add_argument("--targets", default="X86;AArch64",
+    ap.add_argument("--targets", default="all",
                     help="LLVM_TARGETS_TO_BUILD (e.g. 'all', 'X86;AArch64;WebAssembly')")
     ap.add_argument("--platform", default="", help="package name suffix (default: auto)")
     ap.add_argument("--out", default="dist", help="where the package archive goes")
