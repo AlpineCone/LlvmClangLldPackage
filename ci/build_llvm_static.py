@@ -509,7 +509,7 @@ def cmd_package(a) -> None:
     p = paths(a)
     version = llvm_version(p)
     name = f"llvm-clang-static-{version}-{a.platform or platform_name()}"
-    if IS_WIN and a.msvc_crt != "MD":
+    if IS_WIN and a.msvc_crt != "MT":   # /MT is the default, so it gets no suffix
         name += f"-{a.msvc_crt.lower()}"
     pkg = p["pkg_root"] / name
     if pkg.exists():
@@ -545,7 +545,7 @@ def cmd_package(a) -> None:
         info += f"MSVC runtime  : {msvc_runtime(a.msvc_crt)} (/{a.msvc_crt}); link a Release config\n"
         info += f"compiled with : {a.windows_compiler} (MSVC ABI; link with MSVC link.exe or lld-link)\n"
         tools = os.environ.get("VCToolsVersion", "").strip()
-        if tools:
+        if tools and a.msvc_crt == "MD":
             info += (f"MSVC toolset  : {tools} -> apps need a Visual C++ 2015-2022+ "
                      f"redistributable at least this new (or ship it app-locally)\n")
     if IS_MAC:
@@ -619,7 +619,7 @@ STATUS_DLL_NOT_FOUND = 0xC0000135
 STATUS_ENTRYPOINT_NOT_FOUND = 0xC0000139
 
 
-def windows_dll_report(exe: Path, log_file: Path) -> None:
+def windows_dll_report(exe: Path, log_file: Path) -> list[str]:
     """Print each DLL the exe imports, where Windows would load it from and its
     version. Explains 0xC0000135 / 0xC0000139 (missing DLL / missing export)."""
     lines = ["DLL dependencies (search order: exe dir, System32, PATH):"]
@@ -647,6 +647,16 @@ def windows_dll_report(exe: Path, log_file: Path) -> None:
     log_file.parent.mkdir(parents=True, exist_ok=True)
     with open(log_file, "a", encoding="utf-8") as fh:
         fh.write(text + "\n")
+    return dlls
+
+
+def check_static_crt(dlls: list[str]) -> None:
+    """With /MT the exe must not import any Visual C++ or UCRT runtime DLL."""
+    if not dlls:
+        raise SystemExit("could not read the exe's DLL imports, so /MT is unverified")
+    crt = [d for d in dlls if re.match(r"(msvcp|vcruntime|concrt|ucrtbase|api-ms-win-crt)", d, re.I)]
+    if crt:
+        raise SystemExit("built with /MT but still imports: " + ", ".join(crt))
 
 
 def copy_app_local_crt(exe: Path) -> list[str]:
@@ -692,7 +702,9 @@ def cmd_test(a) -> None:
     if not IS_WIN:
         run_logged([exe, resource_dir], log_file)
     else:
-        windows_dll_report(exe, log_file)
+        dlls = windows_dll_report(exe, log_file)
+        if a.msvc_crt == "MT":
+            check_static_crt(dlls)
         try:
             run_logged([exe, resource_dir], log_file)
         except subprocess.CalledProcessError as e:
@@ -727,7 +739,7 @@ def main() -> None:
     ap.add_argument("--platform", default="", help="package name suffix (default: auto)")
     ap.add_argument("--out", default="dist", help="where the package archive goes")
     ap.add_argument("--archive", help="package archive to test (test command)")
-    ap.add_argument("--msvc-crt", default="MD", choices=["MD", "MT"],
+    ap.add_argument("--msvc-crt", default="MT", choices=["MD", "MT"],
                     help="MSVC runtime: MD = /MD (DLL CRT), MT = /MT (static CRT)")
     ap.add_argument("--macos-min", default="11.0", help="macOS deployment target")
     ap.add_argument("--windows-compiler", default="cl", choices=["cl", "clang-cl"],
