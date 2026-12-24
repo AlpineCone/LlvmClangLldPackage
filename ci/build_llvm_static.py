@@ -330,7 +330,10 @@ def cmd_runtimes(a) -> None:
         args = [x for x in args if not x.startswith(("-DCMAKE_C_COMPILER=", "-DCMAKE_CXX_COMPILER="))]
         args += [f"-DCMAKE_C_COMPILER={clang_cl.as_posix()}",
                  f"-DCMAKE_CXX_COMPILER={clang_cl.as_posix()}",
-                 f"-DCMAKE_AR={(tools / 'llvm-lib.exe').as_posix()}"]
+                 f"-DCMAKE_AR={(tools / 'llvm-lib.exe').as_posix()}",
+                 # Without this, only programs that chose the ISO meaning of %s in
+                 # wprintf could link to libc++.
+                 "-DCMAKE_CXX_FLAGS_INIT=/D_CRT_STDIO_ARBITRARY_WIDE_SPECIFIERS"]
     else:
         args += [f"-DCMAKE_C_COMPILER={tools / 'clang'}",
                  f"-DCMAKE_CXX_COMPILER={tools / 'clang++'}"]
