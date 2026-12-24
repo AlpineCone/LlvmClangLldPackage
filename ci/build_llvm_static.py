@@ -651,7 +651,8 @@ def write_cmake_config(pkg: Path, version: str, sys_libs: list[str], targets: st
         f'    INTERFACE_LINK_LIBRARIES "{";".join(link)}"',
     ]
     if IS_WIN:
-        lines.append('    INTERFACE_COMPILE_OPTIONS "$<$<COMPILE_LANG_AND_ID:CXX,MSVC>:/Zc:__cplusplus>"')
+        # Headers of Clang have macros that the old preprocessor of MSVC gets wrong.
+        lines.append('    INTERFACE_COMPILE_OPTIONS "$<$<COMPILE_LANG_AND_ID:CXX,MSVC>:/Zc:__cplusplus;/Zc:preprocessor>"')
     lines += ["  )", "endif()", "unset(_lcs_prefix)", ""]
     (cfg_dir / f"{n}Config.cmake").write_text("\n".join(lines))
     (cfg_dir / f"{LIB_BASENAME}ConfigVersion.cmake").write_text(textwrap.dedent(f"""\
@@ -719,7 +720,7 @@ def cmd_package(a) -> None:
     if IS_MAC:
         info += f"macOS minimum : {a.macos_min}\n"
     info += textwrap.dedent(f"""
-        Compile flags : -std=c++17 -I<pkg>/include -DCINDEX_NO_EXPORTS{' /Zc:__cplusplus' if IS_WIN else ''}
+        Compile flags : -std=c++17 -I<pkg>/include -DCINDEX_NO_EXPORTS{' /Zc:__cplusplus /Zc:preprocessor' if IS_WIN else ''}
         Link flags    : -L<pkg>/lib {flags}
         CMake         : find_package({LIB_BASENAME}) with CMAKE_PREFIX_PATH=<pkg>
         Resource dir  : <pkg>/lib/clang/{major}  (clang builtin headers, needed at runtime
