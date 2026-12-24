@@ -45,6 +45,7 @@
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Verifier.h"
 #include "llvm/MC/TargetRegistry.h"
+#include "llvm/Object/MachO.h"
 #include "llvm/Passes/PassBuilder.h"
 #include "llvm/Support/Compression.h"
 #include "llvm/Support/DynamicLibrary.h"
@@ -688,13 +689,33 @@ static void testRuntimes(const std::string &ResourceDir, const char *Self) {
 
   auto Program = llvm::MemoryBuffer::getFile(Exe);
   bool IsStatic = bool(Program);
-  if (Program)
-    for (const char *Name : {"libc++.so", "libc++.1.dylib", "libstdc++", "libgcc_s",
-                             "libunwind.so", "c++.dll", "msvcp140"})
+  if (Program && Host.isOSDarwin()) {
+    // libc++abi itself has the names of some libraries in it, so look at the
+    // ones that the program really loads.
+    auto File = llvm::object::ObjectFile::createMachOObjectFile((*Program)->getMemBufferRef());
+    if (!File) {
+      llvm::errs() << llvm::toString(File.takeError()) << "\n";
+      IsStatic = false;
+    } else {
+      for (const auto &Command : (*File)->load_commands()) {
+        if (Command.C.cmd != llvm::MachO::LC_LOAD_DYLIB)
+          continue;
+        const auto Dylib = (*File)->getDylibIDLoadCommand(Command);
+        const llvm::StringRef Name(Command.Ptr + Dylib.dylib.name);
+        if (!Name.contains("libSystem")) {
+          llvm::errs() << "the program loads " << Name << "\n";
+          IsStatic = false;
+        }
+      }
+    }
+  } else if (Program) {
+    for (const char *Name : {"libc++.so", "libstdc++", "libgcc_s", "libunwind.so",
+                             "c++.dll", "msvcp140"})
       if ((*Program)->getBuffer().contains_insensitive(Name)) {
         llvm::errs() << "the program mentions " << Name << "\n";
         IsStatic = false;
       }
+  }
   check(IsStatic, "the program needs no C++ library where it runs");
   llvm::sys::fs::remove_directories(Dir);
 }
