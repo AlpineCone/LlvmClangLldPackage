@@ -15,14 +15,21 @@
 //  7. libclang C API parses the source   (static libclang)
 //  8. lld links ELF / Mach-O / COFF / Wasm in-process, and the host-format
 //     shared library is loaded and called (LLD as a library)
+//  9. clang driver + frontend + lld build a C++ program with the libc++ and
+//     compiler-rt of the package, all in-process, and the program is started
 
 #include "clang-c/Index.h"
 #include "clang/Basic/Diagnostic.h"
 #include "clang/Basic/DiagnosticIDs.h"
 #include "clang/Basic/DiagnosticOptions.h"
 #include "clang/CodeGen/CodeGenAction.h"
+#include "clang/Driver/Compilation.h"
+#include "clang/Driver/Driver.h"
+#include "clang/Driver/Job.h"
 #include "clang/Frontend/CompilerInstance.h"
 #include "clang/Frontend/CompilerInvocation.h"
+#include "clang/Frontend/TextDiagnosticPrinter.h"
+#include "clang/FrontendTool/Utils.h"
 #include "clang/Lex/PreprocessorOptions.h"
 #include "lld/Common/Driver.h"
 
@@ -44,6 +51,7 @@
 #include "llvm/Support/Error.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/Path.h"
+#include "llvm/Support/Program.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/TargetSelect.h"
 #include "llvm/Support/raw_ostream.h"
@@ -493,6 +501,205 @@ static void testLibclang(const std::string &ResourceDir) {
 }
 
 // ---------------------------------------------------------------------------
+// The runtimes of the package: build a C++ program the way a self-contained
+// compiler would, without any other compiler or linker, and start it.
+static const char *CxxSource = R"cpp(
+#include <iostream>
+#include <map>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#ifndef _LIBCPP_VERSION
+#error "This is not libc++"
+#endif
+
+struct Base { virtual ~Base() = default; virtual int value() const = 0; };
+struct Derived : Base { int value() const override { return 40; } };
+
+int main() {
+  std::map<std::string, int> counts;
+  for (std::string word : std::vector<std::string>{"green", "fish", "blue", "fish"})
+    ++counts[word];
+
+  int caught = 0;
+  try {
+    (void)counts.at("missing");
+  } catch (const std::out_of_range &) {
+    caught = 1;
+  }
+
+  std::unique_ptr<Base> base = std::make_unique<Derived>();
+  int cast = dynamic_cast<Derived *>(base.get()) ? base->value() : 0;
+
+  // Dividing 128-bit integers takes a function of compiler-rt.
+  volatile __int128 big = (__int128)1 << 100;
+  volatile __int128 divisor = (__int128)1 << 90;
+  int quotient = (int)(big / divisor);
+
+  int exact = 1;
+#ifdef __SIZEOF_FLOAT128__
+  // So does every calculation with __float128.
+  volatile __float128 third = (__float128)1 / 3;
+  exact = third * 3 == 1 && (double)third != third;
+#endif
+
+  std::cout << "libc++ " << counts["fish"] + cast << " " << caught << " "
+            << quotient << " " << exact << std::endl;
+  return 0;
+}
+)cpp";
+
+static bool runCC1(llvm::ArrayRef<const char *> Args) {
+  auto Inv = std::make_shared<clang::CompilerInvocation>();
+  {
+    clang::DiagnosticOptions DiagOpts;
+    clang::TextDiagnosticPrinter Printer(llvm::errs(), DiagOpts);
+    clang::DiagnosticsEngine Diags(clang::DiagnosticIDs::create(), DiagOpts,
+                                   &Printer, /*ShouldOwnClient=*/false);
+    if (!clang::CompilerInvocation::CreateFromArgs(*Inv, Args.drop_front(), Diags))
+      return false;
+  }
+  clang::CompilerInstance CI(Inv);
+  CI.createVirtualFileSystem();
+  CI.createDiagnostics();
+  return clang::ExecuteCompilerInvocation(&CI);
+}
+
+static void testRuntimes(const std::string &ResourceDir, const char *Self) {
+  llvm::outs() << "[libc++ and compiler-rt]\n";
+  llvm::Triple Host(llvm::sys::getProcessTriple());
+  std::string Arch = Host.getArch() == llvm::Triple::aarch64 ? "aarch64" : "x86_64";
+  std::string Triple = Arch + "-unknown-linux-gnu", Folder = Triple;
+  if (Host.isOSDarwin()) {
+    Folder = (Arch == "aarch64" ? "arm64" : Arch) + "-apple-darwin";
+    Triple = (Arch == "aarch64" ? "arm64" : Arch) + "-apple-macosx11.0.0";
+  } else if (Host.isOSWindows()) {
+    Triple = Folder = Arch + "-pc-windows-msvc";
+  }
+
+  // The resource dir is <package>/lib/clang/<major>.
+  llvm::StringRef Package = ResourceDir;
+  for (int I = 0; I < 3; ++I)
+    Package = llvm::sys::path::parent_path(Package);
+  auto InPackage = [&](const std::string &Path) {
+    llvm::SmallString<128> P(Package);
+    llvm::sys::path::append(P, Path);
+    return std::string(P);
+  };
+
+  llvm::SmallString<128> Dir;
+  if (llvm::sys::fs::createUniqueDirectory("runtimes-smoke", Dir)) {
+    check(false, "create temp dir");
+    return;
+  }
+  auto PathIn = [&](const char *Name) {
+    llvm::SmallString<128> P(Dir);
+    llvm::sys::path::append(P, Name);
+    return std::string(P);
+  };
+  std::string Input = PathIn("program.cpp"), Exe = PathIn("program.exe"),
+              Output = PathIn("output.txt");
+  {
+    std::error_code EC;
+    llvm::raw_fd_ostream F(Input, EC);
+    if (EC) {
+      check(false, "write program.cpp: " + EC.message());
+      return;
+    }
+    F << CxxSource;
+  }
+
+  std::string Linker = llvm::sys::fs::getMainExecutable(
+      Self, reinterpret_cast<void *>(&runCC1));
+  std::vector<std::string> Args = {
+      "clang++", "--target=" + Triple, "-std=c++20", "-O1",
+      "-resource-dir", ResourceDir,
+      "-nostdinc++",
+      "-isystem", InPackage("include/" + Folder + "/c++/v1"),
+      "-isystem", InPackage("include/c++/v1"),
+      Input, "-o", Exe,
+      // The driver wants a file that it can start. The link step below runs in
+      // this process instead, so any program will do.
+      "--ld-path=" + Linker, "-fuse-ld=lld",
+      "-nostdlib++", "-L" + InPackage("lib/" + Folder)};
+  if (Host.isOSWindows()) {
+    for (const char *A : {"-fms-runtime-lib=static", "-llibc++", "-llibcpmt"})
+      Args.push_back(A);
+    Args.push_back(InPackage("lib/clang/" + llvm::sys::path::filename(ResourceDir).str() +
+                             "/lib/" + Folder + "/clang_rt.builtins.lib"));
+  } else {
+    Args.push_back("-lc++");
+    if (!Host.isOSDarwin())
+      for (const char *A : {"--rtlib=compiler-rt", "--unwindlib=libunwind",
+                            "-static-libgcc"})
+        Args.push_back(A);
+  }
+  std::vector<const char *> Argv;
+  for (const std::string &A : Args)
+    Argv.push_back(A.c_str());
+
+  clang::DiagnosticOptions DiagOpts;
+  clang::TextDiagnosticPrinter Printer(llvm::errs(), DiagOpts);
+  clang::DiagnosticsEngine Diags(clang::DiagnosticIDs::create(), DiagOpts,
+                                 &Printer, /*ShouldOwnClient=*/false);
+  clang::driver::Driver D(InPackage("bin/clang++"), Triple, Diags);
+  D.setCheckInputsExist(false);
+  std::unique_ptr<clang::driver::Compilation> C(D.BuildCompilation(Argv));
+  check(C && !Diags.hasErrorOccurred(), "plan the build with the clang driver");
+  if (!C || Diags.hasErrorOccurred())
+    return;
+
+  for (const clang::driver::Command &Job : C->getJobs()) {
+    const llvm::opt::ArgStringList &JobArgs = Job.getArguments();
+    bool IsCompile = !JobArgs.empty() && llvm::StringRef(JobArgs[0]) == "-cc1";
+    bool OK;
+    if (IsCompile) {
+      OK = runCC1(JobArgs);
+    } else {
+      std::vector<std::string> LinkArgs = {Host.isOSDarwin()    ? "ld64.lld"
+                                           : Host.isOSWindows() ? "lld-link"
+                                                                : "ld.lld"};
+      LinkArgs.insert(LinkArgs.end(), JobArgs.begin(), JobArgs.end());
+      std::string Log;
+      OK = lldLink(LinkArgs, Log);
+      if (!OK)
+        llvm::errs() << Log << "\n";
+    }
+    check(OK, IsCompile ? "compile C++ with the libc++ headers"
+                        : "link with libc++ and compiler-rt");
+    if (!OK) {
+      Job.Print(llvm::errs(), "\n", /*Quote=*/true);
+      return;
+    }
+  }
+
+  std::string Err;
+  std::optional<llvm::StringRef> Redirects[] = {std::nullopt, llvm::StringRef(Output),
+                                                std::nullopt};
+  int Code = llvm::sys::ExecuteAndWait(Exe, {Exe}, std::nullopt, Redirects,
+                                       /*SecondsToWait=*/60, /*MemoryLimit=*/0, &Err);
+  auto Text = llvm::MemoryBuffer::getFile(Output);
+  std::string Got = Text ? (*Text)->getBuffer().rtrim().str() : "";
+  check(Code == 0 && Got == "libc++ 42 1 1024 1",
+        "start the program (exit code " + std::to_string(Code) + ", printed \"" +
+            Got + "\") " + Err);
+
+  auto Program = llvm::MemoryBuffer::getFile(Exe);
+  bool IsStatic = bool(Program);
+  if (Program)
+    for (const char *Name : {"libc++.so", "libc++.1.dylib", "libstdc++", "libgcc_s",
+                             "libunwind.so", "c++.dll", "msvcp140"})
+      if ((*Program)->getBuffer().contains_insensitive(Name)) {
+        llvm::errs() << "the program mentions " << Name << "\n";
+        IsStatic = false;
+      }
+  check(IsStatic, "the program needs no C++ library where it runs");
+  llvm::sys::fs::remove_directories(Dir);
+}
+
+// ---------------------------------------------------------------------------
 int main(int argc, char **argv) {
   if (argc != 2) {
     llvm::errs() << "usage: " << argv[0] << " <clang-resource-dir>\n";
@@ -517,6 +724,7 @@ int main(int argc, char **argv) {
   testClangAndLLVM(ResourceDir);
   testLibclang(ResourceDir);
   testLld(ResourceDir);
+  testRuntimes(ResourceDir, argv[0]);
 
   llvm::outs() << (Failures ? "\nSMOKE TEST FAILED (" + std::to_string(Failures) +
                                   " failures)\n"

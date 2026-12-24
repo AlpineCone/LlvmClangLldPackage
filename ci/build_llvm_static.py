@@ -7,8 +7,10 @@ Subcommands (run in order; each one reuses the work directory of the previous):
 
   deps     clone + build zlib, zstd, libxml2 as static libs
   llvm     configure + build + install LLVM/Clang static libs against those deps
+  runtimes build compiler-rt and libc++ (with libc++abi and libunwind) for the host,
+           using the clang that the previous step built
   package  merge every archive into one library, write headers, CMake config,
-           link-flags file and licenses, then compress the result
+           link-flags file and licenses, add the runtimes, then compress the result
   test     configure, build and run ci/smoke_test against an extracted package
            (works on a fresh machine: only needs the package + a C++ compiler)
 
@@ -139,8 +141,22 @@ def paths(a):
         "deps": w / "deps",            # install prefix of zlib/zstd/libxml2
         "llvm_build": w / "llvm-build",
         "llvm_install": w / "llvm-install",
+        "runtimes_build": w / "runtimes-build",
+        "runtimes": w / "runtimes-install",
         "pkg_root": w / "package",
     }
+
+
+def runtime_triple() -> str:
+    """The folder name for everything in the runtimes that depends on the target.
+    Each platform has its own, so the runtimes of several packages can be copied
+    into one folder without overwriting each other."""
+    arch = "aarch64" if host_arch() == "arm64" else "x86_64"
+    if IS_WIN:
+        return f"{arch}-pc-windows-msvc"
+    if IS_MAC:
+        return ("arm64" if arch == "aarch64" else arch) + "-apple-darwin"
+    return f"{arch}-unknown-linux-gnu"
 
 
 def dep_libs(deps_prefix: Path) -> dict[str, Path]:
@@ -283,6 +299,148 @@ def cmd_llvm(a) -> None:
         run(["cmake", "--build", p["llvm_build"], "--target", "llvm-ar"], env=env)
     log("install LLVM")
     run(["cmake", "--install", p["llvm_build"]], env=env)
+
+
+# ----------------------------------------------------------------------------
+# runtimes
+# ----------------------------------------------------------------------------
+def cmd_runtimes(a) -> None:
+    """compiler-rt and libc++ are for the programs that a compiler makes with this
+    package, not for the compiler itself. So they stay out of the merged library."""
+    p = paths(a)
+    major = llvm_version(p).split(".")[0]
+    src = Path(a.llvm_src).resolve() / "runtimes"
+    tools = p["llvm_build"] / "bin"
+    exe = ".exe" if IS_WIN else ""
+
+    # libc++ supports only recent compilers, so build it with the clang from the llvm step.
+    log("build clang and the tools for the runtimes")
+    run(["cmake", "--build", p["llvm_build"], "--target", "clang", "llvm-ar"]
+        + ([] if IS_MAC else ["lld"]))
+    # These programs look at their own name to know what to do.
+    for alias, tool in [("clang++", "clang"), ("clang-cl", "clang"),
+                        ("llvm-ranlib", "llvm-ar"), ("llvm-lib", "llvm-ar")]:
+        if not (tools / (alias + exe)).exists():
+            shutil.copy(tools / (tool + exe), tools / (alias + exe))
+
+    triple = runtime_triple()
+    args = common_cmake_args(a)
+    if IS_WIN:
+        clang_cl = tools / "clang-cl.exe"
+        args = [x for x in args if not x.startswith(("-DCMAKE_C_COMPILER=", "-DCMAKE_CXX_COMPILER="))]
+        args += [f"-DCMAKE_C_COMPILER={clang_cl.as_posix()}",
+                 f"-DCMAKE_CXX_COMPILER={clang_cl.as_posix()}",
+                 f"-DCMAKE_AR={(tools / 'llvm-lib.exe').as_posix()}"]
+    else:
+        args += [f"-DCMAKE_C_COMPILER={tools / 'clang'}",
+                 f"-DCMAKE_CXX_COMPILER={tools / 'clang++'}"]
+        if not IS_MAC:
+            args += [f"-DCMAKE_AR={tools / 'llvm-ar'}",
+                     f"-DCMAKE_RANLIB={tools / 'llvm-ranlib'}"]
+
+    # Windows takes the C++ ABI and the unwinder from vcruntime, and macOS has an
+    # unwinder in libSystem, which every program there uses.
+    names = ["compiler-rt", "libcxx"]
+    if not IS_WIN:
+        names.append("libcxxabi")
+    if IS_LINUX:
+        names.append("libunwind")
+
+    def flag(name: str, value: bool) -> str:
+        return f"-D{name}={'ON' if value else 'OFF'}"
+
+    args += [
+        f"-DCMAKE_INSTALL_PREFIX={p['runtimes']}",
+        f"-DLLVM_ENABLE_RUNTIMES={';'.join(names)}",
+        "-DLLVM_INCLUDE_TESTS=OFF",
+        "-DLLVM_INCLUDE_DOCS=OFF",
+        # --- compiler-rt ------------------------------------------------------
+        # With the type, because CMake would otherwise put the current folder in front.
+        f"-DCOMPILER_RT_INSTALL_PATH:STRING=lib/clang/{major}",
+        flag("COMPILER_RT_BUILD_BUILTINS", True),
+        flag("COMPILER_RT_BUILD_PROFILE", True),
+        # The ones for Windows need DLLs next to the program, so they are left out.
+        flag("COMPILER_RT_BUILD_SANITIZERS", not IS_WIN),
+        "-DCOMPILER_RT_BUILD_XRAY=OFF", "-DCOMPILER_RT_BUILD_LIBFUZZER=OFF",
+        "-DCOMPILER_RT_BUILD_CTX_PROFILE=OFF", "-DCOMPILER_RT_BUILD_MEMPROF=OFF",
+        "-DCOMPILER_RT_BUILD_ORC=OFF", "-DCOMPILER_RT_BUILD_GWP_ASAN=OFF",
+        "-DCOMPILER_RT_INCLUDE_TESTS=OFF",
+        # --- libc++ -----------------------------------------------------------
+        "-DLIBCXX_ENABLE_SHARED=OFF", "-DLIBCXX_ENABLE_STATIC=ON",
+        "-DLIBCXX_INCLUDE_TESTS=OFF", "-DLIBCXX_INCLUDE_BENCHMARKS=OFF",
+    ]
+    if IS_MAC:
+        # Only macOS. The runners have the SDKs of all Apple systems.
+        args += ["-DCOMPILER_RT_ENABLE_IOS=OFF", "-DCOMPILER_RT_ENABLE_WATCHOS=OFF",
+                 "-DCOMPILER_RT_ENABLE_TVOS=OFF", "-DCOMPILER_RT_ENABLE_XROS=OFF",
+                 "-DLIBCXXABI_USE_LLVM_UNWINDER=OFF",
+                 # Unlike the clang of Xcode, this one does not look for the SDK on its own.
+                 "-DCMAKE_OSX_SYSROOT=" + capture(["xcrun", "--sdk", "macosx", "--show-sdk-path"]),
+                 # LLVM has no folder per target on macOS. Without one, -L<pkg>/lib
+                 # would make programs pick this libc++ instead of the one of the system.
+                 f"-DLIBCXX_INSTALL_LIBRARY_DIR:STRING=lib/{triple}",
+                 f"-DLIBCXX_INSTALL_INCLUDE_TARGET_DIR:STRING=include/{triple}/c++/v1",
+                 f"-DLIBCXXABI_INSTALL_LIBRARY_DIR:STRING=lib/{triple}"]
+    else:
+        args += ["-DLLVM_ENABLE_PER_TARGET_RUNTIME_DIR=ON",
+                 f"-DLLVM_DEFAULT_TARGET_TRIPLE={triple}",
+                 "-DCOMPILER_RT_DEFAULT_TARGET_ONLY=ON"]
+        args += [f"-DCMAKE_{lang}_COMPILER_TARGET={triple}" for lang in ("C", "CXX", "ASM")]
+    if not IS_WIN:
+        # libc++.a contains libc++abi, so one library is enough to link C++ programs.
+        args += ["-DLIBCXXABI_ENABLE_SHARED=OFF", "-DLIBCXXABI_INCLUDE_TESTS=OFF",
+                 "-DLIBCXX_ENABLE_STATIC_ABI_LIBRARY=ON"]
+    if IS_LINUX:
+        # <pkg>/include is also for the compiler itself, which has an unwind.h already.
+        args += [f"-DLIBUNWIND_INSTALL_INCLUDE_DIR:STRING=include/{triple}/unwind",
+                 "-DLIBUNWIND_ENABLE_SHARED=OFF", "-DLIBUNWIND_INCLUDE_TESTS=OFF",
+                 "-DLIBCXXABI_USE_LLVM_UNWINDER=ON"]
+
+    log(f"configure {', '.join(names)} for {triple}")
+    run(["cmake", "-S", src, "-B", p["runtimes_build"]] + args)
+    log("build the runtimes")
+    run(["cmake", "--build", p["runtimes_build"]])
+    log("install the runtimes")
+    if p["runtimes"].exists():
+        shutil.rmtree(p["runtimes"])
+    run(["cmake", "--install", p["runtimes_build"]])
+    check_runtimes(p["runtimes"], major)
+
+
+def runtime_files(root: Path, major: str) -> dict[str, Path]:
+    """What a program needs from the runtimes, inside a package or install folder."""
+    triple = runtime_triple()
+    rt = root / "lib" / "clang" / major / "lib"
+    if IS_WIN:
+        builtins = rt / triple / "clang_rt.builtins.lib"
+    elif IS_MAC:
+        builtins = rt / "darwin" / "libclang_rt.osx.a"
+    else:
+        builtins = rt / triple / "libclang_rt.builtins.a"
+    files = {
+        "C++ headers": root / "include" / "c++" / "v1" / "vector",
+        "C++ configuration": root / "include" / triple / "c++" / "v1" / "__config_site",
+        "libc++": root / "lib" / triple / ("libc++.lib" if IS_WIN else "libc++.a"),
+        "compiler-rt builtins": builtins,
+    }
+    if IS_LINUX:
+        files["libunwind"] = root / "lib" / triple / "libunwind.a"
+    return files
+
+
+def check_runtimes(root: Path, major: str) -> None:
+    missing = [f"{name}: {f}" for name, f in runtime_files(root, major).items() if not f.is_file()]
+    if missing:
+        for f in sorted((root / "lib").rglob("*")):
+            if f.is_file() and f.suffix in (".a", ".lib"):
+                print(f.relative_to(root))
+        raise SystemExit("missing in the runtimes:\n  " + "\n  ".join(missing))
+
+
+def add_runtimes(p, pkg: Path, major: str) -> None:
+    log("add compiler-rt and libc++")
+    shutil.copytree(p["runtimes"], pkg, dirs_exist_ok=True, symlinks=True)
+    check_runtimes(pkg, major)
 
 
 # ----------------------------------------------------------------------------
@@ -451,6 +609,8 @@ def write_cmake_config(pkg: Path, version: str, sys_libs: list[str], targets: st
     cfg_dir.mkdir(parents=True, exist_ok=True)
     lib_file = (LIB_BASENAME + ".lib") if IS_WIN else ("lib" + LIB_BASENAME + ".a")
     major = version.split(".")[0]
+    triple = runtime_triple()
+    builtins = runtime_files(pkg, major)["compiler-rt builtins"].relative_to(pkg).as_posix()
     n = LIB_BASENAME
     link = ([] if IS_WIN else ["Threads::Threads"]) + sys_libs
     lines = [
@@ -472,6 +632,13 @@ def write_cmake_config(pkg: Path, version: str, sys_libs: list[str], targets: st
         "# resource dir (-resource-dir / HeaderSearchOptions::ResourceDir) when the",
         "# code you compile includes system headers.",
         f'set({n}_RESOURCE_DIR "${{_lcs_prefix}}/lib/clang/{major}")',
+        "# compiler-rt and libc++, for the programs that your compiler makes. They are",
+        "# not linked into your compiler. The first of the include folders has to come first.",
+        f'set({n}_RUNTIME_TRIPLE "{triple}")',
+        f'set({n}_LIBCXX_INCLUDE_DIRS "${{_lcs_prefix}}/include/{triple}/c++/v1"',
+        '    "${_lcs_prefix}/include/c++/v1")',
+        f'set({n}_LIBCXX_LIBRARY_DIR "${{_lcs_prefix}}/lib/{triple}")',
+        f'set({n}_COMPILER_RT_BUILTINS "${{_lcs_prefix}}/{builtins}")',
         "",
         f"if(NOT TARGET {n}::{n})",
         f"  add_library({n}::{n} STATIC IMPORTED)",
@@ -526,6 +693,7 @@ def cmd_package(a) -> None:
     major = version.split(".")[0]
     shutil.copytree(p["llvm_install"] / "lib" / "clang" / major,
                     pkg / "lib" / "clang" / major)
+    add_runtimes(p, pkg, major)
 
     sys_libs = system_libs(p)
     write_cmake_config(pkg, version, sys_libs, a.targets, a.msvc_crt)
@@ -556,6 +724,11 @@ def cmd_package(a) -> None:
         CMake         : find_package({LIB_BASENAME}) with CMAKE_PREFIX_PATH=<pkg>
         Resource dir  : <pkg>/lib/clang/{major}  (clang builtin headers, needed at runtime
                         when the code you compile includes system headers)
+
+        For the programs that your compiler makes:
+        libc++        : <pkg>/lib/{runtime_triple()}, with the headers in
+                        <pkg>/include/{runtime_triple()}/c++/v1 and <pkg>/include/c++/v1
+        compiler-rt   : <pkg>/lib/clang/{major}/lib
         """)
     (pkg / "BUILD-INFO.txt").write_text(info)
     (pkg / "link-flags.txt").write_text(flags + "\n")
@@ -567,6 +740,10 @@ def cmd_package(a) -> None:
     for dst, f in [("LLVM-LICENSE.txt", src / "llvm/LICENSE.TXT"),
                    ("CLANG-LICENSE.txt", src / "clang/LICENSE.TXT"),
                    ("LLD-LICENSE.txt", src / "lld/LICENSE.TXT"),
+                   ("COMPILER-RT-LICENSE.txt", src / "compiler-rt/LICENSE.TXT"),
+                   ("LIBCXX-LICENSE.txt", src / "libcxx/LICENSE.TXT"),
+                   ("LIBCXXABI-LICENSE.txt", src / "libcxxabi/LICENSE.TXT"),
+                   ("LIBUNWIND-LICENSE.txt", src / "libunwind/LICENSE.TXT"),
                    ("ZLIB-LICENSE.txt", p["src"] / "zlib/LICENSE"),
                    ("ZSTD-LICENSE.txt", p["src"] / "zstd/LICENSE"),
                    ("LIBXML2-COPYRIGHT.txt", p["src"] / "libxml2/Copyright")]:
@@ -692,6 +869,8 @@ def cmd_test(a) -> None:
     run_logged(["cmake", "-S", HERE / "smoke_test", "-B", bdir] + args, log_file)
     run_logged(["cmake", "--build", bdir, "--verbose"], log_file)
     exe = bdir / ("smoke_test.exe" if IS_WIN else "smoke_test")
+    if IS_MAC:  # where the headers of macOS are, for the C++ program that the test builds
+        os.environ.setdefault("SDKROOT", capture(["xcrun", "--sdk", "macosx", "--show-sdk-path"]))
     if not IS_WIN:
         log("dynamic dependencies of the test executable")
         if IS_MAC:
@@ -730,7 +909,7 @@ def cmd_test(a) -> None:
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("command", choices=["deps", "llvm", "package", "test"])
+    ap.add_argument("command", choices=["deps", "llvm", "runtimes", "package", "test"])
     ap.add_argument("--work", default="_work", help="scratch directory")
     ap.add_argument("--llvm-src", default="llvm-project", help="llvm-project checkout")
     ap.add_argument("--llvm-ref", default="unknown", help="for BUILD-INFO.txt only")
@@ -747,7 +926,7 @@ def main() -> None:
     ap.add_argument("--launcher", default="", help="compiler launcher, e.g. ccache")
     ap.add_argument("--parallel-link-jobs", type=int, default=0)
     a = ap.parse_args()
-    {"deps": cmd_deps, "llvm": cmd_llvm, "package": cmd_package, "test": cmd_test}[a.command](a)
+    {"deps": cmd_deps, "llvm": cmd_llvm, "runtimes": cmd_runtimes, "package": cmd_package, "test": cmd_test}[a.command](a)
 
 
 if __name__ == "__main__":
