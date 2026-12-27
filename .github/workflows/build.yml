@@ -10,6 +10,7 @@
 # Each package contains:
 #   lib/libLLVMClangStatic.a   (LLVMClangStatic.lib on Windows)  <- the one library
 #   include/                    LLVM, LLVM-C, Clang, Clang-C, LLD headers
+#   lib/libClangdStatic.a      (ClangdStatic.lib on Windows)  <- clangd, for those who want it
 #   lib/clang/<major>/include   Clang builtin headers (resource dir)
 #   lib/clang/<major>/lib       compiler-rt, for the programs that a compiler makes
 #   lib/<target>/, include/c++, include/<target>/c++
@@ -175,7 +176,7 @@ jobs:
           git -c advice.detachedHead=false clone --depth 1 --branch "$LLVM_REF" \
               --filter=blob:none --sparse https://github.com/llvm/llvm-project.git "$LLVM_SRC"
           # lld/MachO needs headers from libunwind too
-          git -C "$LLVM_SRC" sparse-checkout set llvm clang lld cmake third-party libc \
+          git -C "$LLVM_SRC" sparse-checkout set llvm clang clang-tools-extra lld cmake third-party libc \
               compiler-rt libcxx libcxxabi libunwind runtimes
 
       - name: Toolchain info
@@ -195,6 +196,11 @@ jobs:
         run: |
           python ci/build_llvm_static.py llvm --work "$WORK" --llvm-src "$LLVM_SRC" \
             --targets "$TARGETS" --launcher ccache --parallel-link-jobs 2 --windows-compiler "$WINCC"
+
+      - name: Build clangd
+        run: |
+          python ci/build_llvm_static.py clangd --work "$WORK" --llvm-src "$LLVM_SRC" \
+            --launcher ccache --windows-compiler "$WINCC"
 
       - name: Build compiler-rt and libc++
         run: |
@@ -228,6 +234,7 @@ jobs:
           path: |
             ${{ env.WORK }}/llvm-build/CMakeCache.txt
             ${{ env.WORK }}/llvm-build/CMakeFiles/CMakeConfigureLog.yaml
+            ${{ env.WORK }}/clangd-build/CMakeCache.txt
             ${{ env.WORK }}/runtimes-build/CMakeCache.txt
             ${{ env.WORK }}/runtimes-build/CMakeFiles/CMakeConfigureLog.yaml
             ${{ env.WORK }}/deps-build/*/CMakeFiles/CMakeConfigureLog.yaml
@@ -320,6 +327,6 @@ jobs:
           name: LLVM/Clang/LLD ${{ needs.resolve.outputs.ref }} static libraries
           body: |
             Single-file static LLVM + Clang + LLD libraries built from `${{ needs.resolve.outputs.ref }}`
-            (zlib, zstd and libxml2 included), with compiler-rt and libc++ for the target. See BUILD-INFO.txt inside each archive.
+            (zlib, zstd and libxml2 included), with clangd as a library, and with compiler-rt and libc++ for the target. See BUILD-INFO.txt inside each archive.
           files: dist/*
           fail_on_unmatched_files: true

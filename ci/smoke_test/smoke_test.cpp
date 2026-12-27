@@ -5,6 +5,7 @@
 // the merged archive, this fails to link or reports FAIL at runtime.
 //
 // usage: smoke_test <clang-resource-dir>
+//        smoke_test clangd <options of clangd>
 //
 //  1. zlib + zstd round trip             (vendored compression libs)
 //  2. Windows manifest merge             (vendored libxml2)
@@ -31,6 +32,7 @@
 #include "clang/Frontend/TextDiagnosticPrinter.h"
 #include "clang/FrontendTool/Utils.h"
 #include "clang/Lex/PreprocessorOptions.h"
+#include "clangd/ClangdMain.h"
 #include "lld/Common/Driver.h"
 
 #include "llvm/ADT/SmallVector.h"
@@ -722,6 +724,8 @@ static void testRuntimes(const std::string &ResourceDir, const char *Self) {
 
 // ---------------------------------------------------------------------------
 int main(int argc, char **argv) {
+  if (argc > 1 && std::string(argv[1]) == "clangd")
+    return clang::clangd::clangdMain(argc - 1, argv + 1);
   if (argc != 2) {
     llvm::errs() << "usage: " << argv[0] << " <clang-resource-dir>\n";
     return 2;
