@@ -7,6 +7,7 @@ Subcommands (run in order; each one reuses the work directory of the previous):
 
   deps     clone + build zlib, zstd, libxml2 as static libs
   llvm     configure + build + install LLVM/Clang static libs against those deps
+  clangd   build clangd as a static library of its own, with the headers from the llvm step
   runtimes build compiler-rt and libc++ (with libc++abi and libunwind) for the host,
            using the clang that the previous step built
   package  merge every archive into one library, write headers, CMake config,
@@ -40,6 +41,7 @@ DEPS = {
     "libxml2": ("https://github.com/GNOME/libxml2.git", "v2.15.4"),
 }
 
+CLANGD_BASENAME = "ClangdStatic"  # next to it, because not every program wants a language server
 LIB_BASENAME = "LLVMClangStatic"  # -> libLLVMClangStatic.a / LLVMClangStatic.lib
 
 IS_WIN = sys.platform == "win32"
@@ -141,6 +143,7 @@ def paths(a):
         "deps": w / "deps",            # install prefix of zlib/zstd/libxml2
         "llvm_build": w / "llvm-build",
         "llvm_install": w / "llvm-install",
+        "clangd_build": w / "clangd-build",
         "runtimes_build": w / "runtimes-build",
         "runtimes": w / "runtimes-install",
         "pkg_root": w / "package",
@@ -299,6 +302,29 @@ def cmd_llvm(a) -> None:
         run(["cmake", "--build", p["llvm_build"], "--target", "llvm-ar"], env=env)
     log("install LLVM")
     run(["cmake", "--install", p["llvm_build"]], env=env)
+
+
+# ----------------------------------------------------------------------------
+# clangd
+# ----------------------------------------------------------------------------
+def clangd_file() -> str:
+    return CLANGD_BASENAME + ".lib" if IS_WIN else f"lib{CLANGD_BASENAME}.a"
+
+
+def cmd_clangd(a) -> None:
+    p = paths(a)
+    log("build clangd")
+    run(["cmake", "-S", HERE / "clangd", "-B", p["clangd_build"]] + common_cmake_args(a) + [
+        f"-DLLVM_SRC={Path(a.llvm_src).resolve().as_posix()}",
+        f"-DLLVM_INSTALL={p['llvm_install'].as_posix()}"])
+    run(["cmake", "--build", p["clangd_build"]])
+
+
+def add_clangd(p, pkg: Path, llvm_src: Path) -> None:
+    log("add clangd")
+    shutil.copy(p["clangd_build"] / clangd_file(), pkg / "lib" / clangd_file())
+    (pkg / "include" / "clangd").mkdir()
+    shutil.copy(llvm_src / "clang-tools-extra/clangd/tool/ClangdMain.h", pkg / "include" / "clangd")
 
 
 # ----------------------------------------------------------------------------
@@ -657,7 +683,26 @@ def write_cmake_config(pkg: Path, version: str, sys_libs: list[str], targets: st
     if IS_WIN:
         # Headers of Clang have macros that the old preprocessor of MSVC gets wrong.
         lines.append('    INTERFACE_COMPILE_OPTIONS "$<$<COMPILE_LANG_AND_ID:CXX,MSVC>:/Zc:__cplusplus;/Zc:preprocessor>"')
-    lines += ["  )", "endif()", "unset(_lcs_prefix)", ""]
+    lines += [
+        "  )",
+        "endif()",
+        "",
+        "# clangd is a library of its own, with the header clangd/ClangdMain.h. All of it gets",
+        "# linked, because it finds some of its parts only through global variables. CMake can",
+        "# say that since 3.24.",
+        f"if(NOT TARGET {n}::clangd AND NOT CMAKE_VERSION VERSION_LESS 3.24)",
+        f"  add_library({n}::clangdArchive STATIC IMPORTED)",
+        f"  set_target_properties({n}::clangdArchive PROPERTIES",
+        f'    IMPORTED_LOCATION "${{_lcs_prefix}}/lib/{clangd_file()}"',
+        '    IMPORTED_LINK_INTERFACE_LANGUAGES "CXX"',
+        f"    INTERFACE_LINK_LIBRARIES {n}::{n})",
+        f"  add_library({n}::clangd INTERFACE IMPORTED)",
+        f"  set_target_properties({n}::clangd PROPERTIES INTERFACE_LINK_LIBRARIES",
+        f'    "$<LINK_LIBRARY:WHOLE_ARCHIVE,{n}::clangdArchive>;{n}::{n}")',
+        "endif()",
+        "unset(_lcs_prefix)",
+        "",
+    ]
     (cfg_dir / f"{n}Config.cmake").write_text("\n".join(lines))
     (cfg_dir / f"{LIB_BASENAME}ConfigVersion.cmake").write_text(textwrap.dedent(f"""\
         set(PACKAGE_VERSION "{version}")
@@ -699,6 +744,7 @@ def cmd_package(a) -> None:
     shutil.copytree(p["llvm_install"] / "lib" / "clang" / major,
                     pkg / "lib" / "clang" / major)
     add_runtimes(p, pkg, major)
+    add_clangd(p, pkg, Path(a.llvm_src).resolve())
 
     sys_libs = system_libs(p)
     write_cmake_config(pkg, version, sys_libs, a.targets, a.msvc_crt)
@@ -730,6 +776,11 @@ def cmd_package(a) -> None:
         Resource dir  : <pkg>/lib/clang/{major}  (clang builtin headers, needed at runtime
                         when the code you compile includes system headers)
 
+        clangd        : <pkg>/lib/{clangd_file()}, as the CMake target {LIB_BASENAME}::clangd.
+                        clangd/ClangdMain.h declares its main function. Without CMake, link
+                        the whole archive (--whole-archive, -force_load or /WHOLEARCHIVE).
+                        It has none of the checks of clang-tidy.
+
         For the programs that your compiler makes:
         libc++        : <pkg>/lib/{runtime_triple()}, with the headers in
                         <pkg>/include/{runtime_triple()}/c++/v1 and <pkg>/include/c++/v1
@@ -744,6 +795,7 @@ def cmd_package(a) -> None:
     src = Path(a.llvm_src).resolve()
     for dst, f in [("LLVM-LICENSE.txt", src / "llvm/LICENSE.TXT"),
                    ("CLANG-LICENSE.txt", src / "clang/LICENSE.TXT"),
+                   ("CLANG-TOOLS-EXTRA-LICENSE.txt", src / "clang-tools-extra/LICENSE.TXT"),
                    ("LLD-LICENSE.txt", src / "lld/LICENSE.TXT"),
                    ("COMPILER-RT-LICENSE.txt", src / "compiler-rt/LICENSE.TXT"),
                    ("LIBCXX-LICENSE.txt", src / "libcxx/LICENSE.TXT"),
@@ -907,14 +959,30 @@ def cmd_test(a) -> None:
                   "to the exe; this runner's installed runtime is older than the MSVC "
                   "toolset. Apps using the library need an up-to-date VC++ "
                   "redistributable (or to ship it app-locally).", flush=True)
+    test_clangd(exe, resource_dir, work, log_file)
     log("smoke test passed")
+
+
+def test_clangd(exe: Path, resource_dir: Path, work: Path, log_file: Path) -> None:
+    """The smoke test can also be clangd, which looks at a file here. One of its
+    refactorings must be there, because the linker drops them all without the whole archive."""
+    log("clangd reads a file")
+    source = work / "forClangd.cpp"
+    source.write_text("#include <stddef.h>\nint isSmall(size_t a) { return a < 3; }\n")
+    proc = subprocess.run([str(exe), "clangd", f"--check={source}", f"--resource-dir={resource_dir}", "--log=verbose"],
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+    with open(log_file, "a", encoding="utf-8") as fh:
+        fh.write(proc.stdout)
+    if proc.returncode != 0 or "tweak: SwapBinaryOperands" not in proc.stdout:
+        print(proc.stdout)
+        raise SystemExit(f"clangd ended with {proc.returncode}, or it has no refactorings")
 
 
 # ----------------------------------------------------------------------------
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("command", choices=["deps", "llvm", "runtimes", "package", "test"])
+    ap.add_argument("command", choices=["deps", "llvm", "clangd", "runtimes", "package", "test"])
     ap.add_argument("--work", default="_work", help="scratch directory")
     ap.add_argument("--llvm-src", default="llvm-project", help="llvm-project checkout")
     ap.add_argument("--llvm-ref", default="unknown", help="for BUILD-INFO.txt only")
@@ -931,7 +999,7 @@ def main() -> None:
     ap.add_argument("--launcher", default="", help="compiler launcher, e.g. ccache")
     ap.add_argument("--parallel-link-jobs", type=int, default=0)
     a = ap.parse_args()
-    {"deps": cmd_deps, "llvm": cmd_llvm, "runtimes": cmd_runtimes, "package": cmd_package, "test": cmd_test}[a.command](a)
+    {"deps": cmd_deps, "llvm": cmd_llvm, "clangd": cmd_clangd, "runtimes": cmd_runtimes, "package": cmd_package, "test": cmd_test}[a.command](a)
 
 
 if __name__ == "__main__":
