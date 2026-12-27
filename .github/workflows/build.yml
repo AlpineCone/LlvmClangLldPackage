@@ -3,7 +3,7 @@
 # smoke-test executable against it and running it.
 #
 #   - Run manually:  Actions > "LLVM/Clang static library" > Run workflow
-#   - Publish:       push a tag named llvm-static-<llvm version>, e.g.
+#   - Publish:       name a new tag in the field 'release' of Run workflow, or push a tag named llvm-static-<llvm version>, e.g.
 #                    git tag llvm-static-23.1.7 && git push origin llvm-static-23.1.7
 #                    -> builds llvmorg-23.1.7 and attaches the packages to a GitHub release.
 #
@@ -32,6 +32,10 @@ on:
         description: "LLVM_TARGETS_TO_BUILD ('X86;AArch64' is smaller and faster)"
         required: false
         default: "all"
+      release:
+        description: "Publish as a new release with this tag, e.g. 23.1.8-2 (empty = only build and test)"
+        required: false
+        default: ""
   push:
     tags: ["llvm-static-*"]
 
@@ -307,7 +311,7 @@ jobs:
   # --------------------------------------------------------------------------
   release:
     name: Publish GitHub release
-    if: github.ref_type == 'tag'
+    if: github.ref_type == 'tag' || inputs.release != ''
     needs: [resolve, test]
     runs-on: ubuntu-latest
     permissions:
@@ -324,6 +328,8 @@ jobs:
 
       - uses: softprops/action-gh-release@v3
         with:
+          tag_name: ${{ inputs.release || github.ref_name }}
+          target_commitish: ${{ github.sha }}
           name: LLVM/Clang/LLD ${{ needs.resolve.outputs.ref }} static libraries
           body: |
             Single-file static LLVM + Clang + LLD libraries built from `${{ needs.resolve.outputs.ref }}`
