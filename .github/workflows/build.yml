@@ -11,6 +11,10 @@
 #   lib/libLLVMClangStatic.a   (LLVMClangStatic.lib on Windows)  <- the one library
 #   include/                    LLVM, LLVM-C, Clang, Clang-C, LLD headers
 #   lib/clang/<major>/include   Clang builtin headers (resource dir)
+#   lib/clang/<major>/lib       compiler-rt, for the programs that a compiler makes
+#   lib/<target>/, include/c++, include/<target>/c++
+#                               libc++ with libc++abi (and libunwind on Linux), static,
+#                               for the same programs
 #   lib/cmake/LLVMClangStatic/  find_package(LLVMClangStatic) config
 #   link-flags.txt, BUILD-INFO.txt, LICENSES/
 
@@ -170,8 +174,9 @@ jobs:
         run: |
           git -c advice.detachedHead=false clone --depth 1 --branch "$LLVM_REF" \
               --filter=blob:none --sparse https://github.com/llvm/llvm-project.git "$LLVM_SRC"
-          # lld/MachO needs headers from libunwind/include
-          git -C "$LLVM_SRC" sparse-checkout set llvm clang lld cmake third-party libc libunwind/include
+          # lld/MachO needs headers from libunwind too
+          git -C "$LLVM_SRC" sparse-checkout set llvm clang lld cmake third-party libc \
+              compiler-rt libcxx libcxxabi libunwind runtimes
 
       - name: Toolchain info
         run: |
@@ -190,6 +195,11 @@ jobs:
         run: |
           python ci/build_llvm_static.py llvm --work "$WORK" --llvm-src "$LLVM_SRC" \
             --targets "$TARGETS" --launcher ccache --parallel-link-jobs 2 --windows-compiler "$WINCC"
+
+      - name: Build compiler-rt and libc++
+        run: |
+          python ci/build_llvm_static.py runtimes --work "$WORK" --llvm-src "$LLVM_SRC" \
+            --launcher ccache --windows-compiler "$WINCC"
 
       - name: Merge into one static library and package
         id: pkg
@@ -218,6 +228,8 @@ jobs:
           path: |
             ${{ env.WORK }}/llvm-build/CMakeCache.txt
             ${{ env.WORK }}/llvm-build/CMakeFiles/CMakeConfigureLog.yaml
+            ${{ env.WORK }}/runtimes-build/CMakeCache.txt
+            ${{ env.WORK }}/runtimes-build/CMakeFiles/CMakeConfigureLog.yaml
             ${{ env.WORK }}/deps-build/*/CMakeFiles/CMakeConfigureLog.yaml
             ${{ env.WORK }}/test/build/CMakeFiles/CMakeConfigureLog.yaml
             ${{ env.WORK }}/test/smoke_test.log
@@ -308,6 +320,6 @@ jobs:
           name: LLVM/Clang/LLD ${{ needs.resolve.outputs.ref }} static libraries
           body: |
             Single-file static LLVM + Clang + LLD libraries built from `${{ needs.resolve.outputs.ref }}`
-            (zlib, zstd and libxml2 included). See BUILD-INFO.txt inside each archive.
+            (zlib, zstd and libxml2 included), with compiler-rt and libc++ for the target. See BUILD-INFO.txt inside each archive.
           files: dist/*
           fail_on_unmatched_files: true
