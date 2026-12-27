@@ -34,7 +34,21 @@ foreach(folder IN ITEMS clangd clangd/support clangd/index clangd/index/dex clan
   endif()
   list(APPEND sources ${files})
 endforeach()
-list(APPEND sources "${extra}/clangd/tool/ClangdMain.cpp" "${extra}/clangd/tool/Check.cpp")
+
+# On Windows, InitLLVM reads the command line of the process again. For a program
+# that contains clangd, that has other words in it, so those that the program
+# gives to clangdMain stay.
+file(READ "${extra}/clangd/tool/ClangdMain.cpp" main)
+set(start "llvm::InitLLVM X(argc, argv);")
+string(FIND "${main}" "${start}" place)
+if(place EQUAL -1)
+  message(FATAL_ERROR "clangdMain does not begin with '${start}' any more. Look at what it does with its arguments on Windows.")
+endif()
+string(REPLACE "${start}" "int givenCount = argc; char **given = argv; ${start} argc = givenCount; argv = given;" main "${main}")
+file(CONFIGURE OUTPUT "${generated}/ClangdMain.cpp" CONTENT "@main@" @ONLY)
+set_source_files_properties("${generated}/ClangdMain.cpp" PROPERTIES INCLUDE_DIRECTORIES "${extra}/clangd/tool")
+
+list(APPEND sources "${generated}/ClangdMain.cpp" "${extra}/clangd/tool/Check.cpp")
 list(REMOVE_ITEM sources "${extra}/clang-tidy/ClangTidyMain.cpp")
 
 add_library(ClangdStatic STATIC ${sources} "${CMAKE_CURRENT_BINARY_DIR}/CompletionModel.cpp")
